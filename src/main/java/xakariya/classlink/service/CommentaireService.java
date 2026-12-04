@@ -108,4 +108,14 @@ public class CommentaireService {
     public List<Commentaire> getCommentaires(String publicationId) {
         return commentaireRepository.findByPublicationId(publicationId);
     }
+
+    /** Lists the comments of a publication, only for members of its class. */
+    public List<Commentaire> getCommentaires(String publicationId, String utilisateurId) {
+        Publication pub = publicationRepository.findById(publicationId)
+                .orElseThrow(() -> new IllegalArgumentException("Publication introuvable: " + publicationId));
+        if (inscriptionRepository.findByUtilisateurIdAndClasseId(utilisateurId, pub.getClasseId()).isEmpty()) {
+            throw new SecurityException("Vous n'êtes pas membre de cette classe");
+        }
+        return commentaireRepository.findByPublicationId(publicationId);
+    }
 }

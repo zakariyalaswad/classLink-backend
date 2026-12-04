@@ -11,6 +11,10 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+
 import static org.hamcrest.Matchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -25,7 +29,23 @@ class ClassLinkApiTest {
     @Autowired MockMvc mvc;
 
     private static RequestPostProcessor as(String uid) {
+        return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test").claim("email_verified", true));
+    }
+
+    private static RequestPostProcessor asUnverified(String uid) {
+        return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test").claim("email_verified", false));
+    }
+
+    private static RequestPostProcessor asNoVerifiedClaim(String uid) {
         return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test"));
+    }
+
+    private static String parisIso(LocalDateTime dt) {
+        return dt.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+    }
+
+    private static LocalDateTime nowParis() {
+        return LocalDateTime.now(ZoneId.of("Europe/Paris"));
     }
 
     private String json(String user, String method, String url, String body) throws Exception {
@@ -104,14 +124,14 @@ class ClassLinkApiTest {
                 .andExpect(jsonPath("$.note").value(16.5));
         mvc.perform(get("/api/students/grades").with(as("student"))).andExpect(jsonPath("$", hasSize(1)));
 
-        // notifications read + test-email endpoint (unconfigured Resend key in test profile -> graceful FAILED response, 200 OK)
+        // notifications read + test-email endpoint (unconfigured Mailjet key in test profile -> graceful FAILED response, 200 OK)
         mvc.perform(post("/api/notifications/mark-all-read").with(as("student"))).andExpect(status().isOk());
         mvc.perform(get("/api/notifications?unreadOnly=true").with(as("student"))).andExpect(jsonPath("$", hasSize(0)));
         mvc.perform(post("/api/notifications/test-email").with(as("teacher")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.destinataireEmail").value("test-recipient@classlink.test"))
                 .andExpect(jsonPath("$.emailStatus").value("FAILED"))
-                .andExpect(jsonPath("$.emailError", containsString("RESEND_API_KEY")));
+                .andExpect(jsonPath("$.emailError", containsString("MAILJET_API_KEY")));
 
         // settings / archive / regenerate code
         json("teacher", "PUT", "/api/classes/" + classId + "/settings", "{\"publicationAnnonces\":\"ENSEIGNANTS\"}");
@@ -147,5 +167,254 @@ class ClassLinkApiTest {
         // teacher permanently deletes class
         mvc.perform(delete("/api/classes/" + classId).with(as("teacher"))).andExpect(status().isOk());
         mvc.perform(get("/api/classes").with(as("teacher"))).andExpect(jsonPath("$", hasSize(0)));
+    }
+
+    @Test
+    void unverifiedEmailBlockedFromClassLinkApi() throws Exception {
+        // Profile bootstrap is allowed right after Firebase signup before email verification
+        mvc.perform(post("/api/auth/register").with(asUnverified("unv1"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Unv\",\"prenom\":\"One\"}"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/auth/me").with(asUnverified("unv1"))).andExpect(status().isOk());
+
+        mvc.perform(post("/api/auth/register").with(asNoVerifiedClaim("unv2"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Unv\",\"prenom\":\"Two\"}"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/auth/me").with(asNoVerifiedClaim("unv2"))).andExpect(status().isOk());
+
+        for (RequestPostProcessor user : new RequestPostProcessor[]{asUnverified("unv1"), asNoVerifiedClaim("unv2")}) {
+            mvc.perform(get("/api/classes").with(user))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+            mvc.perform(post("/api/classes").with(user).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"nom\":\"Blocked\",\"matiere\":\"Info\"}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+            mvc.perform(post("/api/classes/join").with(user).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"codeAcces\":\"ABC123\"}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+            mvc.perform(get("/api/notifications").with(user))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+            mvc.perform(get("/api/users/profile").with(user))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+        }
+    }
+
+    @Test
+    void teacherCannotJoinOwnClassOrActAsStudent() throws Exception {
+        json("t_role", "POST", "/api/auth/register", "{\"nom\":\"Prof\",\"prenom\":\"Jean\"}");
+        json("s_role", "POST", "/api/auth/register", "{\"nom\":\"Eleve\",\"prenom\":\"Lea\"}");
+
+        String cls = json("t_role", "POST", "/api/classes", "{\"nom\":\"Algo Role\",\"matiere\":\"Info\"}");
+        String classId = JsonPath.read(cls, "$.id");
+        String code = JsonPath.read(cls, "$.codeAcces");
+
+        // Teacher cannot join own class with code
+        mvc.perform(post("/api/classes/join").with(as("t_role")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"codeAcces\":\"" + code + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("enseignant")));
+
+        // Even when archived, teacher still receives the teacher-role error
+        json("t_role", "PUT", "/api/classes/" + classId + "/archive?archivee=true", null);
+        mvc.perform(post("/api/classes/join").with(as("t_role")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"codeAcces\":\"" + code + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("enseignant")));
+        json("t_role", "PUT", "/api/classes/" + classId + "/archive?archivee=false", null);
+
+        // Student joins once, cannot join a second time
+        mvc.perform(post("/api/classes/join").with(as("s_role")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"codeAcces\":\"" + code + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("ETUDIANT"));
+        mvc.perform(post("/api/classes/join").with(as("s_role")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"codeAcces\":\"" + code + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("déjà inscrit")));
+
+        // Teacher creates DEVOIR, cannot submit as student
+        String future = parisIso(nowParis().plusDays(2));
+        String devoir = json("t_role", "POST", "/api/classes/" + classId + "/publications",
+                "{\"type\":\"DEVOIR\",\"titre\":\"DM1\",\"contenu\":\"Sujet\",\"dateLimite\":\"" + future + "\",\"bareme\":20}");
+        String devoirId = JsonPath.read(devoir, "$.id");
+
+        mvc.perform(post("/api/assignments/" + devoirId + "/submissions").with(as("t_role"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"texte\":\"Tentative prof\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("étudiants")));
+
+        // Student cannot execute teacher-only class operations
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("s_role"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"COURS\",\"titre\":\"C1\",\"contenu\":\"Texte\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("s_role"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"DEVOIR\",\"titre\":\"D1\",\"contenu\":\"Texte\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(put("/api/classes/" + classId + "/settings").with(as("s_role"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"codeAccesActif\":false}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/classes/" + classId + "/regenerate-code").with(as("s_role")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(put("/api/classes/" + classId + "/archive?archivee=true").with(as("s_role")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(delete("/api/classes/" + classId).with(as("s_role")))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void pastDateRejectedForDevoirAndCours() throws Exception {
+        json("t_date", "POST", "/api/auth/register", "{\"nom\":\"Date\",\"prenom\":\"Prof\"}");
+        String cls = json("t_date", "POST", "/api/classes", "{\"nom\":\"Calendrier QA\",\"matiere\":\"Maths\"}");
+        String classId = JsonPath.read(cls, "$.id");
+
+        String yesterday = parisIso(nowParis().minusDays(1));
+        String oneHourAgo = parisIso(nowParis().minusHours(1));
+        String inTwoDays = parisIso(nowParis().plusDays(2));
+
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_date"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"DEVOIR\",\"titre\":\"Devoir passé\",\"contenu\":\"x\",\"dateLimite\":\"" + yesterday + "\",\"bareme\":20}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("antérieure")));
+
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_date"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"DEVOIR\",\"titre\":\"Devoir -1h\",\"contenu\":\"x\",\"dateLimite\":\"" + oneHourAgo + "\",\"bareme\":20}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("antérieure")));
+
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_date"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"COURS\",\"titre\":\"Cours passé\",\"contenu\":\"x\",\"dateLimite\":\"" + yesterday + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("antérieure")));
+
+        for (String badBareme : new String[]{"0", "-5", "1500"}) {
+            mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_date"))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"type\":\"DEVOIR\",\"titre\":\"Mauvais bareme\",\"contenu\":\"x\",\"dateLimite\":\"" + inTwoDays + "\",\"bareme\":" + badBareme + "}"))
+                    .andExpect(status().isBadRequest());
+        }
+
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_date"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"DEVOIR\",\"titre\":\"Devoir valide\",\"contenu\":\"x\",\"dateLimite\":\"" + inTwoDays + "\",\"bareme\":20}"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void duplicateClassNameConstraintPerUser() throws Exception {
+        json("t_dup_a", "POST", "/api/auth/register", "{\"nom\":\"Alpha\",\"prenom\":\"Prof\"}");
+        json("t_dup_b", "POST", "/api/auth/register", "{\"nom\":\"Beta\",\"prenom\":\"Prof\"}");
+
+        String clsA = json("t_dup_a", "POST", "/api/classes", "{\"nom\":\"Algèbre Linéaire\",\"matiere\":\"Maths\"}");
+        String classAId = JsonPath.read(clsA, "$.id");
+
+        // Same user cannot create duplicate (exact, case-insensitive, extra spaces)
+        for (String dup : new String[]{"Algèbre Linéaire", "algèbre linéaire", "  Algèbre   Linéaire  "}) {
+            mvc.perform(post("/api/classes").with(as("t_dup_a")).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"nom\":\"" + dup + "\",\"matiere\":\"Maths\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error", containsString("déjà une classe")));
+        }
+
+        // Archived class still blocks duplicate name for the same teacher
+        json("t_dup_a", "PUT", "/api/classes/" + classAId + "/archive?archivee=true", null);
+        mvc.perform(post("/api/classes").with(as("t_dup_a")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Algèbre Linéaire\",\"matiere\":\"Maths\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("archivée")));
+
+        // Another user CAN create a class with the same name
+        mvc.perform(post("/api/classes").with(as("t_dup_b")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Algèbre Linéaire\",\"matiere\":\"Maths\"}"))
+                .andExpect(status().isOk());
+
+        // Student in someone else's class "Physique" CAN still create their own "Physique" as teacher
+        String clsPhys = json("t_dup_a", "POST", "/api/classes", "{\"nom\":\"Physique\",\"matiere\":\"Sciences\"}");
+        String physCode = JsonPath.read(clsPhys, "$.codeAcces");
+        json("t_dup_b", "POST", "/api/classes/join", "{\"codeAcces\":\"" + physCode + "\"}");
+        mvc.perform(post("/api/classes").with(as("t_dup_b")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Physique\",\"matiere\":\"Sciences\"}"))
+                .andExpect(status().isOk());
+
+        // Permanently deleting the archived class frees the name for Teacher A
+        mvc.perform(delete("/api/classes/" + classAId).with(as("t_dup_a"))).andExpect(status().isOk());
+        mvc.perform(post("/api/classes").with(as("t_dup_a")).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"nom\":\"Algèbre Linéaire\",\"matiere\":\"Maths\"}"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void qaSecurityAndEdgeCases() throws Exception {
+        json("t_sec", "POST", "/api/auth/register", "{\"nom\":\"Sec\",\"prenom\":\"Prof\"}");
+        json("s_sec", "POST", "/api/auth/register", "{\"nom\":\"Sec\",\"prenom\":\"Eleve\"}");
+        json("o_sec", "POST", "/api/auth/register", "{\"nom\":\"Sec\",\"prenom\":\"Intrus\"}");
+
+        String cls = json("t_sec", "POST", "/api/classes", "{\"nom\":\"Sécurité QA\",\"matiere\":\"Info\"}");
+        String classId = JsonPath.read(cls, "$.id");
+        String code = JsonPath.read(cls, "$.codeAcces");
+        json("s_sec", "POST", "/api/classes/join", "{\"codeAcces\":\"" + code + "\"}");
+
+        String future = parisIso(nowParis().plusDays(3));
+        String devoir = json("t_sec", "POST", "/api/classes/" + classId + "/publications",
+                "{\"type\":\"DEVOIR\",\"titre\":\"TP Sécu\",\"contenu\":\"Analyse\",\"dateLimite\":\"" + future + "\",\"bareme\":20}");
+        String devoirId = JsonPath.read(devoir, "$.id");
+
+        // Outsider blocked on publication and comments
+        mvc.perform(get("/api/publications/" + devoirId).with(as("o_sec"))).andExpect(status().isForbidden());
+        mvc.perform(get("/api/publications/" + devoirId + "/comments").with(as("o_sec"))).andExpect(status().isForbidden());
+
+        // Empty announcement and empty submission rejected
+        mvc.perform(post("/api/classes/" + classId + "/publications").with(as("t_sec"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"ANNONCE\",\"titre\":\"\",\"contenu\":\"\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/assignments/" + devoirId + "/submissions").with(as("s_sec"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"texte\":\"   \"}"))
+                .andExpect(status().isBadRequest());
+
+        // Submission + grading bounds + immutable after grading
+        String rem = json("s_sec", "POST", "/api/assignments/" + devoirId + "/submissions", "{\"texte\":\"Rendu final\"}");
+        String remId = JsonPath.read(rem, "$.id");
+        mvc.perform(put("/api/submissions/" + remId + "/grade").with(as("t_sec"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"note\":-1}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(put("/api/submissions/" + remId + "/grade").with(as("t_sec"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"note\":25}"))
+                .andExpect(status().isBadRequest());
+        json("t_sec", "PUT", "/api/submissions/" + remId + "/grade", "{\"note\":15,\"correction\":\"OK\"}");
+
+        mvc.perform(post("/api/assignments/" + devoirId + "/submissions").with(as("s_sec"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"texte\":\"Modification tardive\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error", containsString("déjà été noté")));
+
+        // Prevent open mail relay on test-email
+        mvc.perform(post("/api/notifications/test-email?to=other@evil.test").with(as("t_sec")))
+                .andExpect(status().isForbidden());
+
+        // Per-class notifications toggle persists & suppresses notifications for that class
+        mvc.perform(put("/api/classes/" + classId + "/notifications?actives=false").with(as("s_sec")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.notificationsActives").value(false));
+        int beforeCount = JsonPath.<java.util.List<?>>read(
+                json("s_sec", "GET", "/api/notifications", null), "$").size();
+        json("t_sec", "POST", "/api/classes/" + classId + "/publications",
+                "{\"type\":\"ANNONCE\",\"titre\":\"Silencieuse\",\"contenu\":\"Test notif\"}");
+        int afterCount = JsonPath.<java.util.List<?>>read(
+                json("s_sec", "GET", "/api/notifications", null), "$").size();
+        org.junit.jupiter.api.Assertions.assertEquals(beforeCount, afterCount);
     }
 }

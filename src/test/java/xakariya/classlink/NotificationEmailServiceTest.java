@@ -31,16 +31,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Comprehensive unit, mocked-HTTPS, and embedded-HTTP integration tests for ClassLink notifications
- * and Resend HTTPS Email API delivery:
+ * and Mailjet Send API v3.1 HTTPS delivery:
  * 1. Notification creation & DocumentStore persistence
  * 2. Recipient email resolution (Utilisateur DB, Inscription fallback, Firebase Auth UID provider)
- * 3. Successful HTTPS API delivery to https://api.resend.com/emails (port 443)
+ * 3. Successful HTTPS API delivery to https://api.mailjet.com/v3.1/send (port 443)
  * 4. Missing & invalid recipient email handling
- * 5. HTTP error handling: invalid API key (401/403), invalid sender address (local + 422), rate limits (429), 5xx, network/timeout
- * 6. API key / Bearer token sanitization (never leaked in errors or logs)
+ * 5. HTTP error handling: missing secret key, invalid API key (401/403), invalid sender (local + 400/200-error), rate limits (429), 5xx, network/timeout
+ * 6. API key / Secret key / Basic token sanitization (never leaked in errors or logs)
  * 7. Duplicate-send protection & retry behavior without duplicate notifications
  * 8. Notification persistence when email delivery fails
- * 9. Smoke-test email delivery via Resend (MAIL_TEST_TO)
+ * 9. Smoke-test email delivery via Mailjet (MAIL_TEST_TO)
  * 10. Real Java HttpClient integration test against an embedded HTTP server
  */
 class NotificationEmailServiceTest {
@@ -76,15 +76,18 @@ class NotificationEmailServiceTest {
 
     record CapturedRequest(URI uri, Map<String, String> headers, String jsonBody) {}
 
-    /** Mocked HTTPS transport capturing every request sent to https://api.resend.com/emails. */
-    static class MockResendHttpTransport implements ResendEmailSender.HttpTransport {
+    /** Mocked HTTPS transport capturing every request sent to https://api.mailjet.com/v3.1/send. */
+    static class MockMailjetHttpTransport implements MailjetEmailSender.HttpTransport {
         final List<CapturedRequest> requests = new CopyOnWriteArrayList<>();
         final AtomicInteger callCount = new AtomicInteger(0);
-        volatile ResendEmailSender.HttpTransport delegate =
-                (uri, headers, body) -> new ResendEmailSender.HttpExchangeResult(200, "{\"id\":\"re_mock_12345\"}");
+        volatile MailjetEmailSender.HttpTransport delegate =
+                (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
+                        200,
+                        "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"to@classlink.test\",\"MessageID\":123456789}]}]}"
+                );
 
         @Override
-        public ResendEmailSender.HttpExchangeResult execute(URI uri, Map<String, String> headers, String jsonBody)
+        public MailjetEmailSender.HttpExchangeResult execute(URI uri, Map<String, String> headers, String jsonBody)
                 throws IOException, InterruptedException {
             callCount.incrementAndGet();
             requests.add(new CapturedRequest(uri, new LinkedHashMap<>(headers), jsonBody));
@@ -92,23 +95,28 @@ class NotificationEmailServiceTest {
         }
     }
 
+    private static String basicAuth(String apiKey, String secretKey) {
+        return "Basic " + Base64.getEncoder().encodeToString((apiKey + ":" + secretKey).getBytes(StandardCharsets.UTF_8));
+    }
+
     @Test
     void enforcesHttpsEndpointForNonLoopbackHosts() {
         assertThrows(IllegalArgumentException.class, () ->
-                new ResendEmailSender("re_test_key_123456", "noreply@classlink.test", "http://api.resend.com/emails", null)
+                new MailjetEmailSender("mj_test_api_key", "mj_test_secret_key", "noreply@classlink.test", "http://api.mailjet.com/v3.1/send", null)
         );
     }
 
     @Test
-    void createsNotificationPersistsInStoreAndDeliversEmailOverHttpsToResendApi() throws Exception {
+    void createsNotificationPersistsInStoreAndDeliversEmailOverHttpsToMailjetApi() throws Exception {
         saveUser("teacher-1", "Alice", "Durand", "alice.teacher@classlink.test");
         saveUser("student-1", "Bob", "Martin", "bob.student@classlink.test");
 
-        MockResendHttpTransport transport = new MockResendHttpTransport();
-        ResendEmailSender sender = new ResendEmailSender(
-                "re_live_secretKey123456",
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
+        MailjetEmailSender sender = new MailjetEmailSender(
+                "mj_live_apiKey123",
+                "mj_live_secretKey456",
                 "noreply@classlink.edu",
-                ResendEmailSender.DEFAULT_RESEND_API_URL,
+                MailjetEmailSender.DEFAULT_MAILJET_API_URL,
                 transport
         );
         NotificationService service = new NotificationService(
@@ -141,20 +149,22 @@ class NotificationEmailServiceTest {
         assertEquals(1, transport.requests.size());
         CapturedRequest req = transport.requests.get(0);
         assertEquals("https", req.uri().getScheme());
-        assertEquals("api.resend.com", req.uri().getHost());
+        assertEquals("api.mailjet.com", req.uri().getHost());
         assertEquals(-1, req.uri().getPort()); // Default HTTPS port 443
-        assertEquals("/emails", req.uri().getPath());
-        assertEquals("Bearer re_live_secretKey123456", req.headers().get("Authorization"));
+        assertEquals("/v3.1/send", req.uri().getPath());
+        assertEquals(basicAuth("mj_live_apiKey123", "mj_live_secretKey456"), req.headers().get("Authorization"));
         assertEquals("application/json", req.headers().get("Content-Type"));
 
         JsonNode payload = mapper.readTree(req.jsonBody());
-        assertEquals("ClassLink <noreply@classlink.edu>", payload.get("from").asText());
-        assertEquals("bob.student@classlink.test", payload.get("to").get(0).asText());
+        JsonNode msg = payload.get("Messages").get(0);
+        assertEquals("noreply@classlink.edu", msg.get("From").get("Email").asText());
+        assertEquals("ClassLink", msg.get("From").get("Name").asText());
+        assertEquals("bob.student@classlink.test", msg.get("To").get(0).get("Email").asText());
         assertEquals("[ClassLink - Architecture Logicielle] Nouveau devoir : TP Spring <script>alert(1)</script>",
-                payload.get("subject").asText());
+                msg.get("Subject").asText());
 
-        String html = payload.get("html").asText();
-        String text = payload.get("text").asText();
+        String html = msg.get("HTMLPart").asText();
+        String text = msg.get("TextPart").asText();
         assertTrue(html.contains("ClassLink"));
         assertTrue(html.contains("Bob Martin"));
         assertTrue(html.contains("Architecture Logicielle"));
@@ -195,9 +205,9 @@ class NotificationEmailServiceTest {
         saveUser("uid-no-email", "Sans", "Email", "");
         saveUser("uid-bad-email", "Bad", "Email", "not-an-email@@bad..com");
 
-        MockResendHttpTransport transport = new MockResendHttpTransport();
-        ResendEmailSender sender = new ResendEmailSender(
-                "re_test_12345678", "ClassLink <noreply@classlink.edu>", ResendEmailSender.DEFAULT_RESEND_API_URL, transport
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
+        MailjetEmailSender sender = new MailjetEmailSender(
+                "mj_test_api123", "mj_test_sec456", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -224,19 +234,21 @@ class NotificationEmailServiceTest {
     }
 
     @Test
-    void handlesInvalidApiKeyInvalidSenderRateLimitsAndMasksSecrets() {
+    void handlesInvalidApiKeyMissingSecretInvalidSenderRateLimitsAndMasksSecrets() {
         saveUser("student-err", "Sara", "Benali", "sara@classlink.test");
 
-        String secretApiKey = "re_SuperSecretResendKey987654321";
-        MockResendHttpTransport transport = new MockResendHttpTransport();
+        String secretApiKey = "mj_SuperSecretApiKey987654";
+        String secretKey = "mj_SuperSecretPrivateKey321";
+        String basicToken = Base64.getEncoder().encodeToString((secretApiKey + ":" + secretKey).getBytes(StandardCharsets.UTF_8));
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
 
-        // A. Invalid API key (HTTP 401) containing key echo in error response -> non-retryable + masked
-        transport.delegate = (uri, headers, body) -> new ResendEmailSender.HttpExchangeResult(
+        // A. Invalid credentials (HTTP 401) echoing key/secret/token -> non-retryable + masked
+        transport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
                 401,
-                "{\"statusCode\":401,\"name\":\"invalid_api_key\",\"message\":\"API key " + secretApiKey + " is invalid\"}"
+                "{\"ErrorCode\":\"MJ-401\",\"ErrorMessage\":\"Invalid credentials " + secretApiKey + " / " + secretKey + " / Basic " + basicToken + "\"}"
         );
-        ResendEmailSender invalidKeySender = new ResendEmailSender(
-                secretApiKey, "ClassLink <noreply@classlink.edu>", ResendEmailSender.DEFAULT_RESEND_API_URL, transport
+        MailjetEmailSender invalidKeySender = new MailjetEmailSender(
+                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
         );
         NotificationService serviceWithBadKey = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -250,13 +262,33 @@ class NotificationEmailServiceTest {
         assertEquals(EmailStatus.FAILED, authFailed.getEmailStatus());
         assertEquals(1, authFailed.getEmailAttempts()); // Non-retryable 401 stops after 1 attempt
         assertFalse(authFailed.getEmailError().contains(secretApiKey));
+        assertFalse(authFailed.getEmailError().contains(secretKey));
+        assertFalse(authFailed.getEmailError().contains(basicToken));
         assertTrue(authFailed.getEmailError().contains("***"));
         assertFalse(invalidKeySender.toString().contains(secretApiKey));
+        assertFalse(invalidKeySender.toString().contains(secretKey));
+
+        // A2. Missing MAILJET_SECRET_KEY -> non-retryable, zero HTTP calls
+        MockMailjetHttpTransport noSecretTransport = new MockMailjetHttpTransport();
+        MailjetEmailSender missingSecretSender = new MailjetEmailSender(
+                secretApiKey, "", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, noSecretTransport
+        );
+        NotificationService serviceMissingSecret = new NotificationService(
+                notificationRepository, preferenceRepository, userEmailResolver,
+                emailTemplateService, missingSecretSender, "http://localhost:4200", 2
+        );
+        Notification missingSecretNotif = serviceMissingSecret.envoyerNotification(
+                "student-err", "c1", "Sécurité", TypeNotification.NOUVELLE_ANNONCE,
+                "Annonce Secret", "Contenu", "/classes/c1"
+        );
+        assertEquals(EmailStatus.FAILED, missingSecretNotif.getEmailStatus());
+        assertEquals(0, noSecretTransport.callCount.get());
+        assertTrue(missingSecretNotif.getEmailError().contains("MAILJET_SECRET_KEY"));
 
         // B. Invalid sender address (malformed MAIL_FROM) -> non-retryable, zero HTTP calls
-        MockResendHttpTransport badFromTransport = new MockResendHttpTransport();
-        ResendEmailSender invalidFromSender = new ResendEmailSender(
-                secretApiKey, "invalid-sender-format", ResendEmailSender.DEFAULT_RESEND_API_URL, badFromTransport
+        MockMailjetHttpTransport badFromTransport = new MockMailjetHttpTransport();
+        MailjetEmailSender invalidFromSender = new MailjetEmailSender(
+                secretApiKey, secretKey, "invalid-sender-format", MailjetEmailSender.DEFAULT_MAILJET_API_URL, badFromTransport
         );
         NotificationService serviceWithBadFrom = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -271,14 +303,14 @@ class NotificationEmailServiceTest {
         assertEquals(0, badFromTransport.callCount.get());
         assertTrue(badFromNotif.getEmailError().contains("MAIL_FROM"));
 
-        // C. HTTP 422 unverified sender domain from Resend -> non-retryable, notification still persisted
-        MockResendHttpTransport unverifiedDomainTransport = new MockResendHttpTransport();
-        unverifiedDomainTransport.delegate = (uri, headers, body) -> new ResendEmailSender.HttpExchangeResult(
-                422,
-                "{\"statusCode\":422,\"name\":\"validation_error\",\"message\":\"The gmail.com domain is not verified.\"}"
+        // C. HTTP 400 unverified sender from Mailjet -> non-retryable, notification still persisted
+        MockMailjetHttpTransport unverifiedDomainTransport = new MockMailjetHttpTransport();
+        unverifiedDomainTransport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
+                400,
+                "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorCode\":\"send-0008\",\"ErrorMessage\":\"Sender email address is not validated.\"}]}]}"
         );
-        ResendEmailSender unverifiedSender = new ResendEmailSender(
-                secretApiKey, "sender@gmail.com", ResendEmailSender.DEFAULT_RESEND_API_URL, unverifiedDomainTransport
+        MailjetEmailSender unverifiedSender = new MailjetEmailSender(
+                secretApiKey, secretKey, "sender@gmail.com", MailjetEmailSender.DEFAULT_MAILJET_API_URL, unverifiedDomainTransport
         );
         NotificationService serviceUnverified = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -290,22 +322,47 @@ class NotificationEmailServiceTest {
         );
         assertEquals(EmailStatus.FAILED, domainFailed.getEmailStatus());
         assertEquals(1, domainFailed.getEmailAttempts());
-        assertTrue(domainFailed.getEmailError().contains("422"));
+        assertTrue(domainFailed.getEmailError().contains("400"));
+        assertTrue(domainFailed.getEmailError().contains("send-0008"));
+
+        // C2. HTTP 200 with per-message Status=error -> non-retryable FAILED
+        MockMailjetHttpTransport messageErrorTransport = new MockMailjetHttpTransport();
+        messageErrorTransport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
+                200,
+                "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorCode\":\"MJ-001\",\"ErrorMessage\":\"Blocked recipient\"}]}]}"
+        );
+        MailjetEmailSender msgErrSender = new MailjetEmailSender(
+                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, messageErrorTransport
+        );
+        NotificationService msgErrService = new NotificationService(
+                notificationRepository, preferenceRepository, userEmailResolver,
+                emailTemplateService, msgErrSender, "http://localhost:4200", 2
+        );
+        Notification msgErrNotif = msgErrService.envoyerNotification(
+                "student-err", "c1", "Sécurité", TypeNotification.NOUVEAU_COURS,
+                "Cours 3", "Support", "/classes/c1"
+        );
+        assertEquals(EmailStatus.FAILED, msgErrNotif.getEmailStatus());
+        assertEquals(1, msgErrNotif.getEmailAttempts());
+        assertTrue(msgErrNotif.getEmailError().contains("MJ-001"));
 
         // D. HTTP 429 rate limit on attempt 1 -> automatic retry succeeds on attempt 2!
-        MockResendHttpTransport rateLimitTransport = new MockResendHttpTransport();
+        MockMailjetHttpTransport rateLimitTransport = new MockMailjetHttpTransport();
         AtomicInteger rlAttempt = new AtomicInteger(0);
         rateLimitTransport.delegate = (uri, headers, body) -> {
             if (rlAttempt.incrementAndGet() == 1) {
-                return new ResendEmailSender.HttpExchangeResult(
+                return new MailjetEmailSender.HttpExchangeResult(
                         429,
-                        "{\"statusCode\":429,\"name\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}"
+                        "{\"ErrorCode\":\"MJ-429\",\"ErrorMessage\":\"Too many requests\"}"
                 );
             }
-            return new ResendEmailSender.HttpExchangeResult(200, "{\"id\":\"re_after_ratelimit\"}");
+            return new MailjetEmailSender.HttpExchangeResult(
+                    200,
+                    "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"sara@classlink.test\",\"MessageID\":999001}]}]}"
+            );
         };
-        ResendEmailSender rlSender = new ResendEmailSender(
-                secretApiKey, "ClassLink <noreply@classlink.edu>", ResendEmailSender.DEFAULT_RESEND_API_URL, rateLimitTransport
+        MailjetEmailSender rlSender = new MailjetEmailSender(
+                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, rateLimitTransport
         );
         NotificationService rlService = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -319,21 +376,21 @@ class NotificationEmailServiceTest {
         assertEquals(2, recoveredFrom429.getEmailAttempts());
         assertEquals(2, rateLimitTransport.callCount.get());
 
-        // All 4 notifications remain persisted in the store
-        assertEquals(4, notificationRepository.findByUtilisateurId("student-err").size());
+        // All 6 notifications remain persisted in the store
+        assertEquals(6, notificationRepository.findByUtilisateurId("student-err").size());
     }
 
     @Test
     void handlesNetworkFailuresSupportsManualRetryAndPreventsDuplicateSends() {
         saveUser("student-retry", "Lucas", "Bernard", "lucas@classlink.test");
 
-        MockResendHttpTransport transport = new MockResendHttpTransport();
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
         transport.delegate = (uri, headers, body) -> {
             throw new HttpTimeoutException("HTTPS connection timed out");
         };
 
-        ResendEmailSender sender = new ResendEmailSender(
-                "re_test_retryKey123", "ClassLink <noreply@classlink.edu>", ResendEmailSender.DEFAULT_RESEND_API_URL, transport
+        MailjetEmailSender sender = new MailjetEmailSender(
+                "mj_test_retryApi", "mj_test_retrySecret", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -361,7 +418,10 @@ class NotificationEmailServiceTest {
             if (recoveryStep.incrementAndGet() == 1) {
                 throw new ConnectException("Transient network reset");
             }
-            return new ResendEmailSender.HttpExchangeResult(200, "{\"id\":\"re_recovered_789\"}");
+            return new MailjetEmailSender.HttpExchangeResult(
+                    200,
+                    "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"lucas@classlink.test\",\"MessageID\":789001}]}]}"
+            );
         };
 
         Notification retried = service.retryFailedEmail(failed.getId(), "student-retry");
@@ -385,9 +445,9 @@ class NotificationEmailServiceTest {
                 null, "student-pref", TypeNotification.NOUVEAU_COMMENTAIRE, true, false
         ));
 
-        MockResendHttpTransport transport = new MockResendHttpTransport();
-        ResendEmailSender sender = new ResendEmailSender(
-                "re_test_prefKey123", "noreply@classlink.edu", ResendEmailSender.DEFAULT_RESEND_API_URL, transport
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
+        MailjetEmailSender sender = new MailjetEmailSender(
+                "mj_test_prefApi", "mj_test_prefSecret", "noreply@classlink.edu", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -414,13 +474,14 @@ class NotificationEmailServiceTest {
         AtomicInteger serverHits = new AtomicInteger(0);
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/emails", exchange -> {
+        server.createContext("/v3.1/send", exchange -> {
             serverHits.incrementAndGet();
             capturedAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
             capturedContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
             capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
 
-            byte[] resp = "{\"id\":\"re_integration_ok_42\"}".getBytes(StandardCharsets.UTF_8);
+            byte[] resp = "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"nadia@classlink.test\",\"MessageID\":420001}]}]}"
+                    .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, resp.length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -431,11 +492,12 @@ class NotificationEmailServiceTest {
 
         try {
             int port = server.getAddress().getPort();
-            String localApiUrl = "http://127.0.0.1:" + port + "/emails";
+            String localApiUrl = "http://127.0.0.1:" + port + "/v3.1/send";
 
-            ResendEmailSender realHttpSender = new ResendEmailSender(
-                    "re_integrationKey_abcdef",
-                    "ClassLink <onboarding@resend.dev>",
+            MailjetEmailSender realHttpSender = new MailjetEmailSender(
+                    "mj_integration_api",
+                    "mj_integration_secret",
+                    "ClassLink <zakariyalaswad@gmail.com>",
                     localApiUrl
             );
             NotificationService service = new NotificationService(
@@ -452,13 +514,14 @@ class NotificationEmailServiceTest {
             assertEquals(EmailStatus.SENT, sent.getEmailStatus());
             assertEquals("nadia@classlink.test", sent.getDestinataireEmail());
             assertEquals(1, serverHits.get());
-            assertEquals("Bearer re_integrationKey_abcdef", capturedAuthHeader.get());
+            assertEquals(basicAuth("mj_integration_api", "mj_integration_secret"), capturedAuthHeader.get());
             assertEquals("application/json", capturedContentType.get());
 
-            JsonNode firstJson = mapper.readTree(capturedBody.get());
-            assertEquals("ClassLink <onboarding@resend.dev>", firstJson.get("from").asText());
-            assertEquals("nadia@classlink.test", firstJson.get("to").get(0).asText());
-            assertTrue(firstJson.get("html").asText().contains("Bienvenue en Informatique"));
+            JsonNode firstMsg = mapper.readTree(capturedBody.get()).get("Messages").get(0);
+            assertEquals("zakariyalaswad@gmail.com", firstMsg.get("From").get("Email").asText());
+            assertEquals("ClassLink", firstMsg.get("From").get("Name").asText());
+            assertEquals("nadia@classlink.test", firstMsg.get("To").get(0).get("Email").asText());
+            assertTrue(firstMsg.get("HTMLPart").asText().contains("Bienvenue en Informatique"));
 
             // 2. Smoke-test email (MAIL_TEST_TO) over real HTTP socket
             Notification smoke = service.sendSmokeTestEmail("student-http", "");
@@ -466,9 +529,9 @@ class NotificationEmailServiceTest {
             assertEquals("qa@classlink.test", smoke.getDestinataireEmail());
             assertEquals(2, serverHits.get());
 
-            JsonNode smokeJson = mapper.readTree(capturedBody.get());
-            assertEquals("qa@classlink.test", smokeJson.get("to").get(0).asText());
-            assertTrue(smokeJson.get("subject").asText().contains("Resend"));
+            JsonNode smokeMsg = mapper.readTree(capturedBody.get()).get("Messages").get(0);
+            assertEquals("qa@classlink.test", smokeMsg.get("To").get(0).get("Email").asText());
+            assertTrue(smokeMsg.get("Subject").asText().contains("Mailjet"));
         } finally {
             server.stop(0);
         }

@@ -3,6 +3,7 @@ package xakariya.classlink.controller;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 import xakariya.classlink.domain.model.Notification;
 import xakariya.classlink.service.NotificationService;
@@ -55,10 +56,19 @@ public class NotificationController {
     }
 
     @PostMapping("/test-email")
-    public ResponseEntity<Notification> sendSmokeTestEmail(
-            @AuthenticationPrincipal(expression = "subject") String userId,
+    public ResponseEntity<?> sendSmokeTestEmail(
+            @AuthenticationPrincipal Jwt jwt,
             @RequestParam(required = false) String to) {
-        String target = (to != null && !to.isBlank()) ? to.trim() : mailTestTo;
+        String userId = jwt.getSubject();
+        String ownEmail = jwt.getClaimAsString("email");
+        String target = mailTestTo;
+        if (to != null && !to.isBlank()) {
+            // Prevent the endpoint from being used as an open mail relay: only the user's own address is accepted.
+            if (ownEmail == null || !to.trim().equalsIgnoreCase(ownEmail.trim())) {
+                return ResponseEntity.status(403).body(Map.of("error", "Vous ne pouvez envoyer un email de test qu'à votre propre adresse"));
+            }
+            target = to.trim();
+        }
         return ResponseEntity.ok(notificationService.sendSmokeTestEmail(userId, target));
     }
 }

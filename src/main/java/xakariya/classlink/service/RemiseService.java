@@ -52,8 +52,20 @@ public class RemiseService {
             throw new IllegalStateException("La classe est archivée, soumission impossible");
         }
 
-        if (inscriptionRepository.findByUtilisateurIdAndClasseId(etudiantId, classe.getId()).isEmpty()) {
-            throw new SecurityException("Vous n'êtes pas inscrit à cette classe");
+        Inscription inscription = inscriptionRepository.findByUtilisateurIdAndClasseId(etudiantId, classe.getId())
+                .orElseThrow(() -> new SecurityException("Vous n'êtes pas inscrit à cette classe"));
+        if (inscription.getRole() != RoleClasse.ETUDIANT) {
+            throw new SecurityException("Seuls les étudiants de la classe peuvent remettre un devoir");
+        }
+
+        if ((texte == null || texte.isBlank()) && (piecesJointes == null || piecesJointes.isEmpty())) {
+            throw new IllegalArgumentException("La remise ne peut pas être vide (texte ou fichier requis)");
+        }
+
+        // Une remise déjà notée ne peut plus être modifiée par l'étudiant
+        var dejaRemise = remiseRepository.findByDevoirIdAndEtudiantId(devoirId, etudiantId);
+        if (dejaRemise.isPresent() && dejaRemise.get().getNote() != null) {
+            throw new IllegalStateException("Ce devoir a déjà été noté, la remise ne peut plus être modifiée");
         }
 
         Utilisateur etudiant = utilisateurRepository.findById(etudiantId)
@@ -113,8 +125,9 @@ public class RemiseService {
         Utilisateur enseignant = utilisateurRepository.findById(enseignantId)
                 .orElseThrow(() -> new IllegalArgumentException("Enseignant introuvable"));
 
-        if (note != null && devoir.getBareme() != null && (note < 0 || note > devoir.getBareme())) {
-            throw new IllegalArgumentException("La note doit être comprise entre 0 et " + devoir.getBareme());
+        if (note == null || note.isNaN() || note < 0 || (devoir.getBareme() != null && note > devoir.getBareme())) {
+            throw new IllegalArgumentException(
+                    "La note doit être comprise entre 0 et " + (devoir.getBareme() != null ? devoir.getBareme() : "le barème"));
         }
 
         remise.setNote(note);

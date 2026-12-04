@@ -20,8 +20,9 @@ public class CommentaireController {
     }
 
     @GetMapping("/api/publications/{pubId}/comments")
-    public ResponseEntity<List<Commentaire>> getComments(@PathVariable String pubId) {
-        return ResponseEntity.ok(commentaireService.getCommentaires(pubId));
+    public ResponseEntity<List<Commentaire>> getComments(@PathVariable String pubId,
+                                                         @AuthenticationPrincipal(expression = "subject") String userId) {
+        return ResponseEntity.ok(commentaireService.getCommentaires(pubId, userId));
     }
 
     @PostMapping("/api/publications/{pubId}/comments")

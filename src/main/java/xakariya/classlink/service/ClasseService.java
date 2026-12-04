@@ -38,18 +38,38 @@ public class ClasseService {
         this.remiseRepository = remiseRepository;
     }
 
+    public static final int NOM_MAX_LENGTH = 100;
+
     public Classe creerClasse(String nom, String description, String matiere, String createurId) {
         if (nom == null || nom.isBlank()) {
             throw new IllegalArgumentException("Le nom de la classe est requis");
+        }
+        String nomNormalise = nom.trim().replaceAll("\\s+", " ");
+        if (nomNormalise.length() > NOM_MAX_LENGTH) {
+            throw new IllegalArgumentException("Le nom de la classe ne doit pas dépasser " + NOM_MAX_LENGTH + " caractères");
         }
 
         Utilisateur createur = utilisateurRepository.findById(createurId)
                 .orElseThrow(() -> new IllegalArgumentException("Utilisateur non trouvé: " + createurId));
 
+        // Contrainte : un même enseignant ne peut pas avoir deux classes portant le même nom
+        // (comparaison insensible à la casse et aux espaces, classes archivées comprises).
+        for (Inscription ins : inscriptionRepository.findByUtilisateurId(createurId)) {
+            if (ins.getRole() != RoleClasse.ENSEIGNANT) continue;
+            classeRepository.findById(ins.getClasseId()).ifPresent(existing -> {
+                if (existing.getNom() != null
+                        && existing.getNom().trim().replaceAll("\\s+", " ").equalsIgnoreCase(nomNormalise)) {
+                    throw new IllegalStateException("Vous avez déjà une classe nommée \"" + existing.getNom().trim()
+                            + "\"" + (Boolean.TRUE.equals(existing.getArchivee()) ? " (archivée)" : "")
+                            + ". Choisissez un autre nom.");
+                }
+            });
+        }
+
         Classe classe = new Classe();
-        classe.setNom(nom);
-        classe.setDescription(description != null ? description : "");
-        classe.setMatiere(matiere != null ? matiere : "Général");
+        classe.setNom(nomNormalise);
+        classe.setDescription(description != null ? description.trim() : "");
+        classe.setMatiere(matiere != null && !matiere.isBlank() ? matiere.trim() : "Général");
         classe.setCodeAcces(genererCodeAccesUnique());
         classe.setArchivee(false);
         classe.setDateCreation(LocalDateTime.now());
@@ -85,6 +105,16 @@ public class ClasseService {
         Classe classe = classeRepository.findByCodeAcces(codeAcces.trim().toUpperCase())
                 .orElseThrow(() -> new IllegalArgumentException("Aucune classe ne correspond à ce code"));
 
+        var existing = inscriptionRepository.findByUtilisateurIdAndClasseId(utilisateurId, classe.getId());
+        if (existing.isPresent()) {
+            // Un utilisateur ne peut avoir qu'un seul rôle par classe : l'enseignant ne peut pas
+            // rejoindre sa propre classe comme étudiant, et un étudiant ne peut pas la rejoindre deux fois.
+            if (existing.get().getRole() == RoleClasse.ENSEIGNANT) {
+                throw new IllegalStateException("Vous êtes l'enseignant de cette classe : vous ne pouvez pas la rejoindre en tant qu'étudiant");
+            }
+            throw new IllegalStateException("Vous êtes déjà inscrit à cette classe");
+        }
+
         if (Boolean.TRUE.equals(classe.getArchivee())) {
             throw new IllegalStateException("Cette classe est archivée et ne peut plus être rejointe");
         }
@@ -96,11 +126,6 @@ public class ClasseService {
 
         Utilisateur u = utilisateurRepository.findById(utilisateurId)
                 .orElseThrow(() -> new IllegalArgumentException("Utilisateur non trouvé: " + utilisateurId));
-
-        var existing = inscriptionRepository.findByUtilisateurIdAndClasseId(utilisateurId, classe.getId());
-        if (existing.isPresent()) {
-            return existing.get();
-        }
 
         Inscription inscription = new Inscription();
         inscription.setClasseId(classe.getId());
@@ -199,6 +224,14 @@ public class ClasseService {
         return inscriptionRepository.findByClasseId(classeId);
     }
 
+    /** Per-class notification preference of the current member. */
+    public Inscription setNotificationsClasse(String classeId, String utilisateurId, boolean actives) {
+        Inscription ins = inscriptionRepository.findByUtilisateurIdAndClasseId(utilisateurId, classeId)
+                .orElseThrow(() -> new SecurityException("Vous n'êtes pas membre de cette classe"));
+        ins.setNotificationsActives(actives);
+        return inscriptionRepository.save(ins);
+    }
+
     private Classe getClasseValidee(String classeId) {
         return classeRepository.findById(classeId)
                 .orElseThrow(() -> new IllegalArgumentException("Classe introuvable: " + classeId));
@@ -218,10 +251,16 @@ public class ClasseService {
     }
 
     private String genererCodeAccesUnique() {
-        StringBuilder sb = new StringBuilder(6);
-        for (int i = 0; i < 6; i++) {
-            sb.append(CODE_CHARS.charAt(random.nextInt(CODE_CHARS.length())));
+        for (int attempt = 0; attempt < 20; attempt++) {
+            StringBuilder sb = new StringBuilder(6);
+            for (int i = 0; i < 6; i++) {
+                sb.append(CODE_CHARS.charAt(random.nextInt(CODE_CHARS.length())));
+            }
+            String code = sb.toString();
+            if (classeRepository.findByCodeAcces(code).isEmpty()) {
+                return code;
+            }
         }
-        return sb.toString();
+        throw new IllegalStateException("Impossible de générer un code d'accès unique, réessayez");
     }
 }

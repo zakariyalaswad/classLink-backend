@@ -1,5 +1,6 @@
 package xakariya.classlink.service;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import xakariya.classlink.domain.enums.PermissionPublication;
 import xakariya.classlink.domain.enums.RoleClasse;
@@ -12,10 +13,15 @@ import xakariya.classlink.repository.PublicationRepository;
 import xakariya.classlink.repository.UtilisateurRepository;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 @Service
 public class PublicationService {
+
+    @Value("${app.timezone:Europe/Paris}")
+    private String appTimeZone = "Europe/Paris";
 
     private final PublicationRepository publicationRepository;
     private final ClasseRepository classeRepository;
@@ -64,6 +70,10 @@ public class PublicationService {
         if (!verifierDroitPublierAnnonce(classeId, auteurId)) {
             throw new SecurityException("Vous n'avez pas l'autorisation de publier une annonce dans cette classe");
         }
+        if ((titre == null || titre.isBlank()) && (contenu == null || contenu.isBlank())
+                && (piecesJointes == null || piecesJointes.isEmpty())) {
+            throw new IllegalArgumentException("L'annonce ne peut pas être vide");
+        }
 
         Utilisateur auteur = utilisateurRepository.findById(auteurId)
                 .orElseThrow(() -> new IllegalArgumentException("Auteur non trouvé: " + auteurId));
@@ -96,6 +106,7 @@ public class PublicationService {
      */
     public Publication publierCours(String classeId, String enseignantId, String titre, String contenu, List<PieceJointe> piecesJointes) {
         verifierRoleEnseignant(classeId, enseignantId);
+        validerTitre(titre);
 
         Utilisateur enseignant = utilisateurRepository.findById(enseignantId)
                 .orElseThrow(() -> new IllegalArgumentException("Enseignant non trouvé: " + enseignantId));
@@ -107,7 +118,7 @@ public class PublicationService {
         cours.setNomAuteur(enseignant.getNomComplet());
         cours.setPhotoUrlAuteur(enseignant.getPhotoUrl());
         cours.setType(TypePublication.COURS);
-        cours.setTitre(titre);
+        cours.setTitre(titre.trim());
         cours.setContenu(contenu);
         cours.setPiecesJointes(piecesJointes);
         cours.setDatePublication(LocalDateTime.now());
@@ -128,6 +139,11 @@ public class PublicationService {
     public Publication creerDevoir(String classeId, String enseignantId, String titre, String instructions,
                                    LocalDateTime dateLimite, Double bareme, List<PieceJointe> piecesJointes) {
         verifierRoleEnseignant(classeId, enseignantId);
+        validerTitre(titre);
+        validerDateLimite(dateLimite);
+        if (bareme != null && (bareme.isNaN() || bareme <= 0 || bareme > 1000)) {
+            throw new IllegalArgumentException("Le barème doit être un nombre strictement positif (max 1000)");
+        }
 
         Utilisateur enseignant = utilisateurRepository.findById(enseignantId)
                 .orElseThrow(() -> new IllegalArgumentException("Enseignant non trouvé: " + enseignantId));
@@ -139,7 +155,7 @@ public class PublicationService {
         devoir.setNomAuteur(enseignant.getNomComplet());
         devoir.setPhotoUrlAuteur(enseignant.getPhotoUrl());
         devoir.setType(TypePublication.DEVOIR);
-        devoir.setTitre(titre);
+        devoir.setTitre(titre.trim());
         devoir.setContenu(instructions);
         devoir.setDateLimite(dateLimite);
         devoir.setBareme(bareme != null ? bareme : 20.0);
@@ -150,10 +166,35 @@ public class PublicationService {
 
         notifierMembres(classe, enseignantId, TypeNotification.NOUVEAU_DEVOIR,
                 "Nouveau devoir : " + saved.getTitre(),
-                "Un nouveau devoir à rendre avant le " + dateLimite + " est disponible",
+                dateLimite != null
+                        ? "Un nouveau devoir à rendre avant le " + dateLimite.format(DATE_FR) + " est disponible"
+                        : "Un nouveau devoir est disponible",
                 "/classes/" + classeId + "?tab=WORK");
 
         return saved;
+    }
+
+    private static final DateTimeFormatter DATE_FR = DateTimeFormatter.ofPattern("dd/MM/yyyy 'à' HH:mm");
+
+    /** Rejects deadlines strictly before the current date/time (with a 1-minute clock-skew grace). */
+    public void validerDateLimite(LocalDateTime dateLimite) {
+        if (dateLimite != null && dateLimite.isBefore(maintenant().minusMinutes(1))) {
+            throw new IllegalArgumentException("La date limite ne peut pas être antérieure à la date actuelle");
+        }
+    }
+
+    /** Current time in the application time zone (the front-end sends local Europe/Paris date-times). */
+    private LocalDateTime maintenant() {
+        return LocalDateTime.now(ZoneId.of(appTimeZone));
+    }
+
+    private static void validerTitre(String titre) {
+        if (titre == null || titre.isBlank()) {
+            throw new IllegalArgumentException("Le titre est requis");
+        }
+        if (titre.trim().length() > 200) {
+            throw new IllegalArgumentException("Le titre ne doit pas dépasser 200 caractères");
+        }
     }
 
     /**
@@ -177,6 +218,12 @@ public class PublicationService {
     public Publication getPublicationById(String id) {
         return publicationRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Publication introuvable: " + id));
+    }
+
+    public void verifierMembre(String classeId, String utilisateurId) {
+        if (inscriptionRepository.findByUtilisateurIdAndClasseId(utilisateurId, classeId).isEmpty()) {
+            throw new SecurityException("Accès refusé : vous n'êtes pas inscrit à cette classe");
+        }
     }
 
     private void verifierRoleEnseignant(String classeId, String utilisateurId) {

@@ -27,7 +27,7 @@ public class NotificationService {
     private final PreferenceNotificationRepository preferenceRepository;
     private final UserEmailResolver userEmailResolver;
     private final EmailTemplateService emailTemplateService;
-    private final ResendEmailSender resendEmailSender;
+    private final MailjetEmailSender mailjetEmailSender;
     private final String frontendUrl;
     private final int maxEmailRetries;
     private final String mailTestTo;
@@ -40,7 +40,7 @@ public class NotificationService {
                                PreferenceNotificationRepository preferenceRepository,
                                UserEmailResolver userEmailResolver,
                                EmailTemplateService emailTemplateService,
-                               ResendEmailSender resendEmailSender,
+                               MailjetEmailSender mailjetEmailSender,
                                @Value("${app.frontend-url:http://localhost:4200}") String frontendUrl,
                                @Value("${app.mail.max-retries:2}") int maxEmailRetries,
                                @Value("${app.mail.test-to:}") String mailTestTo) {
@@ -48,7 +48,7 @@ public class NotificationService {
         this.preferenceRepository = preferenceRepository;
         this.userEmailResolver = userEmailResolver;
         this.emailTemplateService = emailTemplateService;
-        this.resendEmailSender = resendEmailSender;
+        this.mailjetEmailSender = mailjetEmailSender;
         this.frontendUrl = frontendUrl != null ? frontendUrl.trim() : "http://localhost:4200";
         this.maxEmailRetries = Math.max(1, maxEmailRetries);
         this.mailTestTo = mailTestTo != null ? mailTestTo.trim() : "";
@@ -58,15 +58,15 @@ public class NotificationService {
                                PreferenceNotificationRepository preferenceRepository,
                                UserEmailResolver userEmailResolver,
                                EmailTemplateService emailTemplateService,
-                               ResendEmailSender resendEmailSender,
+                               MailjetEmailSender mailjetEmailSender,
                                String frontendUrl,
                                int maxEmailRetries) {
         this(notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, resendEmailSender, frontendUrl, maxEmailRetries, "");
+                emailTemplateService, mailjetEmailSender, frontendUrl, maxEmailRetries, "");
     }
 
     /**
-     * Dispatches an in-app notification and automatically sends an email to the recipient via Resend.
+     * Dispatches an in-app notification and automatically sends an email to the recipient via Mailjet.
      * In-app notifications are persisted in Firebase Realtime Database first and are always
      * preserved even if email delivery fails.
      */
@@ -167,19 +167,19 @@ public class NotificationService {
             for (int attempt = 1; attempt <= maxEmailRetries; attempt++) {
                 attemptsMade = priorAttempts + attempt;
                 try {
-                    String providerId = resendEmailSender.sendHtmlEmail(toEmail, subject, htmlBody, textBody);
+                    String providerId = mailjetEmailSender.sendHtmlEmail(toEmail, subject, htmlBody, textBody);
                     notif.setEmailAttempts(attemptsMade);
                     notif.setEmailStatus(EmailStatus.SENT);
                     notif.setEmailSentAt(LocalDateTime.now());
                     notif.setEmailError(null);
                     Notification sentNotif = notificationRepository.save(notif);
-                    log.info("[EMAIL SENT] Notification [{}] envoyée via Resend (id={}) à <{}> (tentative {})",
+                    log.info("[EMAIL SENT] Notification [{}] envoyée via Mailjet (id={}) à <{}> (tentative {})",
                             notificationId, providerId, toEmail, attemptsMade);
                     return sentNotif;
                 } catch (Exception e) {
                     lastError = e;
                     // Do not waste retry attempts on non-retryable configuration/auth/validation errors
-                    if (e instanceof ResendEmailSender.ResendDeliveryException rde && !rde.isRetryable()) {
+                    if (e instanceof MailjetEmailSender.MailjetDeliveryException mde && !mde.isRetryable()) {
                         break;
                     }
                     if (e instanceof IllegalStateException) {
@@ -188,7 +188,7 @@ public class NotificationService {
                 }
             }
 
-            String sanitizedError = resendEmailSender.sanitizeErrorMessage(lastError);
+            String sanitizedError = mailjetEmailSender.sanitizeErrorMessage(lastError);
             notif.setEmailAttempts(attemptsMade);
             notif.setEmailStatus(EmailStatus.FAILED);
             notif.setEmailError(sanitizedError);
@@ -237,7 +237,7 @@ public class NotificationService {
     }
 
     /**
-     * Sends a single Resend HTTPS API smoke-test email to MAIL_TEST_TO (or the caller's resolved email)
+     * Sends a single Mailjet HTTPS API smoke-test email to MAIL_TEST_TO (or the caller's resolved email)
      * without broadcasting to other registered users.
      */
     public Notification sendSmokeTestEmail(String callerUid, String configuredTestTo) {
@@ -247,10 +247,10 @@ public class NotificationService {
 
         Notification probe = new Notification();
         probe.setUtilisateurId(callerUid);
-        probe.setNomClasse("Vérification Resend");
+        probe.setNomClasse("Vérification Mailjet");
         probe.setType(TypeNotification.NOUVELLE_ANNONCE);
-        probe.setTitre("Test de livraison email ClassLink (Resend)");
-        probe.setMessage("Cet email confirme que l'envoi HTTPS via l'API Resend de ClassLink fonctionne.");
+        probe.setTitre("Test de livraison email ClassLink (Mailjet)");
+        probe.setMessage("Cet email confirme que l'envoi HTTPS via l'API Mailjet de ClassLink fonctionne.");
         probe.setLienCible("/notifications");
         probe.setDateCreation(LocalDateTime.now());
         probe.setDestinataireEmail(targetEmail);
@@ -268,16 +268,16 @@ public class NotificationService {
         String textBody = emailTemplateService.buildPlainTextEmail(probe, recipientName, frontendUrl);
 
         try {
-            String messageId = resendEmailSender.sendHtmlEmail(targetEmail, subject, htmlBody, textBody);
+            String messageId = mailjetEmailSender.sendHtmlEmail(targetEmail, subject, htmlBody, textBody);
             probe.setEmailStatus(EmailStatus.SENT);
             probe.setEmailSentAt(LocalDateTime.now());
             probe.setEmailError(null);
-            log.info("[RESEND SMOKE TEST SENT] Email de test accepté par Resend (id={}) pour <{}>", messageId, targetEmail);
+            log.info("[MAILJET SMOKE TEST SENT] Email de test accepté par Mailjet (id={}) pour <{}>", messageId, targetEmail);
         } catch (Exception e) {
-            String sanitized = resendEmailSender.sanitizeErrorMessage(e);
+            String sanitized = mailjetEmailSender.sanitizeErrorMessage(e);
             probe.setEmailStatus(EmailStatus.FAILED);
             probe.setEmailError(sanitized);
-            log.warn("[RESEND SMOKE TEST FAILED] Échec d'envoi vers <{}> : {}", targetEmail, sanitized);
+            log.warn("[MAILJET SMOKE TEST FAILED] Échec d'envoi vers <{}> : {}", targetEmail, sanitized);
         }
         return probe;
     }

@@ -133,4 +133,11 @@ public class ClasseController {
         classeService.verifierMembre(id, userId);
         return ResponseEntity.ok(classeService.getMembresClasse(id));
     }
+
+    @PutMapping("/{id}/notifications")
+    public ResponseEntity<Inscription> setClassNotifications(@PathVariable String id,
+                                                             @AuthenticationPrincipal(expression = "subject") String userId,
+                                                             @RequestParam boolean actives) {
+        return ResponseEntity.ok(classeService.setNotificationsClasse(id, userId, actives));
+    }
 }

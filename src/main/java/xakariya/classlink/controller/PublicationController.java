@@ -41,6 +41,7 @@ public class PublicationController {
             @AuthenticationPrincipal(expression = "subject") String userId,
             @RequestBody CreatePublicationRequest req) {
         try {
+            publicationService.validerDateLimite(req.dateLimite);
             Publication p;
             if (req.type == TypePublication.DEVOIR) {
                 p = publicationService.creerDevoir(classId, userId, req.titre, req.contenu,
@@ -57,12 +58,16 @@ public class PublicationController {
     }
 
     @GetMapping("/api/publications/{id}")
-    public ResponseEntity<?> getPublicationById(@PathVariable String id) {
+    public ResponseEntity<?> getPublicationById(@PathVariable String id,
+                                                @AuthenticationPrincipal(expression = "subject") String userId) {
+        Publication p;
         try {
-            return ResponseEntity.ok(publicationService.getPublicationById(id));
+            p = publicationService.getPublicationById(id);
         } catch (Exception e) {
             return ResponseEntity.notFound().build();
         }
+        publicationService.verifierMembre(p.getClasseId(), userId);
+        return ResponseEntity.ok(p);
     }
 
     @GetMapping("/api/classes/{classId}/check-announcement-permission")

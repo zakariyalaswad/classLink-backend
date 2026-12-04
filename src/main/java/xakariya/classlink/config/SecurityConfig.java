@@ -1,10 +1,19 @@
 package xakariya.classlink.config;
 
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authorization.AuthorizationDecision;
+import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.config.Customizer;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
@@ -28,6 +37,10 @@ public class SecurityConfig {
     @Value("${app.cors.allowed-origins}")
     private List<String> allowedOrigins;
 
+    /** When true, every API call (except profile bootstrap) requires a Firebase token with email_verified=true. */
+    @Value("${app.auth.require-email-verified:true}")
+    private boolean requireEmailVerified;
+
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         http
@@ -36,12 +49,46 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/error").permitAll()
-                        .requestMatchers("/api/**").authenticated()
+                        // Profile bootstrap is allowed before the email is verified (sign-up flow).
+                        .requestMatchers(HttpMethod.POST, "/api/auth/register").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated()
+                        .requestMatchers("/api/**").access(emailVerifiedAuthorization())
                         .anyRequest().denyAll())
+                .exceptionHandling(ex -> ex.accessDeniedHandler((request, response, denied) -> {
+                    response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                    response.setContentType("application/json;charset=UTF-8");
+                    var current = SecurityContextHolder.getContext().getAuthentication();
+                    if (requireEmailVerified && !isEmailVerified(current)) {
+                        response.getWriter().write(
+                                "{\"error\":\"Veuillez vérifier votre adresse email avant d'accéder à ClassLink.\",\"code\":\"EMAIL_NOT_VERIFIED\"}");
+                    } else {
+                        response.getWriter().write("{\"error\":\"Accès refusé\"}");
+                    }
+                }))
                 .oauth2ResourceServer(oauth -> oauth.jwt(Customizer.withDefaults()))
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .formLogin(AbstractHttpConfigurer::disable);
         return http.build();
+    }
+
+    private AuthorizationManager<RequestAuthorizationContext> emailVerifiedAuthorization() {
+        return (authentication, context) -> {
+            Authentication a = authentication.get();
+            boolean authenticated = a != null && a.isAuthenticated() && !(a instanceof AnonymousAuthenticationToken);
+            if (!authenticated) {
+                return new AuthorizationDecision(false);
+            }
+            return new AuthorizationDecision(!requireEmailVerified || isEmailVerified(a));
+        };
+    }
+
+    /** Firebase ID tokens carry the boolean claim "email_verified". */
+    static boolean isEmailVerified(Authentication a) {
+        if (a instanceof JwtAuthenticationToken token) {
+            Object claim = token.getToken().getClaims().get("email_verified");
+            return Boolean.TRUE.equals(claim) || "true".equalsIgnoreCase(String.valueOf(claim));
+        }
+        return false;
     }
 
     /** Validates Firebase Auth ID tokens (signature, issuer and audience = Firebase project). */
