@@ -27,10 +27,10 @@ public class NotificationService {
     private final PreferenceNotificationRepository preferenceRepository;
     private final UserEmailResolver userEmailResolver;
     private final EmailTemplateService emailTemplateService;
-    private final MailjetEmailSender mailjetEmailSender;
+    private final GoogleAppsScriptEmailSender emailSender;
     private final String frontendUrl;
     private final int maxEmailRetries;
-    private final String mailTestTo;
+    private final String emailTestTo;
 
     /** Guards against concurrent email sends for the same notification ID. */
     private final Set<String> inFlightNotificationIds = ConcurrentHashMap.newKeySet();
@@ -40,36 +40,36 @@ public class NotificationService {
                                PreferenceNotificationRepository preferenceRepository,
                                UserEmailResolver userEmailResolver,
                                EmailTemplateService emailTemplateService,
-                               MailjetEmailSender mailjetEmailSender,
+                               GoogleAppsScriptEmailSender emailSender,
                                @Value("${app.frontend-url:http://localhost:4200}") String frontendUrl,
-                               @Value("${app.mail.max-retries:2}") int maxEmailRetries,
-                               @Value("${app.mail.test-to:}") String mailTestTo) {
+                               @Value("${app.email.max-retries:2}") int maxEmailRetries,
+                               @Value("${app.email.test-to:}") String emailTestTo) {
         this.notificationRepository = notificationRepository;
         this.preferenceRepository = preferenceRepository;
         this.userEmailResolver = userEmailResolver;
         this.emailTemplateService = emailTemplateService;
-        this.mailjetEmailSender = mailjetEmailSender;
+        this.emailSender = emailSender;
         this.frontendUrl = frontendUrl != null ? frontendUrl.trim() : "http://localhost:4200";
         this.maxEmailRetries = Math.max(1, maxEmailRetries);
-        this.mailTestTo = mailTestTo != null ? mailTestTo.trim() : "";
+        this.emailTestTo = emailTestTo != null ? emailTestTo.trim() : "";
 
-        log.info("[NOTIFICATION SERVICE INIT] frontendUrl={} | maxEmailRetries={} | mailTestToConfigured={} | mailjetConfigured={}",
-                this.frontendUrl, this.maxEmailRetries, !this.mailTestTo.isEmpty(), mailjetEmailSender.isConfigured());
+        log.info("[NOTIFICATION SERVICE INIT] frontendUrl={} | maxEmailRetries={} | emailTestToConfigured={} | googleScriptConfigured={}",
+                this.frontendUrl, this.maxEmailRetries, !this.emailTestTo.isEmpty(), emailSender.isConfigured());
     }
 
     public NotificationService(NotificationRepository notificationRepository,
                                PreferenceNotificationRepository preferenceRepository,
                                UserEmailResolver userEmailResolver,
                                EmailTemplateService emailTemplateService,
-                               MailjetEmailSender mailjetEmailSender,
+                               GoogleAppsScriptEmailSender emailSender,
                                String frontendUrl,
                                int maxEmailRetries) {
         this(notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, mailjetEmailSender, frontendUrl, maxEmailRetries, "");
+                emailTemplateService, emailSender, frontendUrl, maxEmailRetries, "");
     }
 
     /**
-     * Dispatches an in-app notification and automatically sends an email to the recipient via Mailjet.
+     * Dispatches an in-app notification and automatically sends an email to the recipient via Google Apps Script + Gmail.
      * In-app notifications are persisted in Firebase Realtime Database first and are always
      * preserved even if email delivery fails.
      */
@@ -154,8 +154,8 @@ public class NotificationService {
                 return notif;
             }
 
-            log.info("[EMAIL DELIVERY START] notificationId={} | uid={} | mailjetConfigured={}",
-                    notificationId, notif.getUtilisateurId(), mailjetEmailSender.isConfigured());
+            log.info("[EMAIL DELIVERY START] notificationId={} | uid={} | googleScriptConfigured={}",
+                    notificationId, notif.getUtilisateurId(), emailSender.isConfigured());
 
             int priorAttempts = notif.getEmailAttempts() != null ? notif.getEmailAttempts() : 0;
 
@@ -177,7 +177,6 @@ public class NotificationService {
             String recipientName = userEmailResolver.resolveDisplayNameByUid(notif.getUtilisateurId());
             String subject = emailTemplateService.buildSubject(notif);
             String htmlBody = emailTemplateService.buildHtmlEmail(notif, recipientName, frontendUrl);
-            String textBody = emailTemplateService.buildPlainTextEmail(notif, recipientName, frontendUrl);
 
             Exception lastError = null;
             int attemptsMade = priorAttempts;
@@ -187,23 +186,32 @@ public class NotificationService {
                 log.info("[EMAIL ATTEMPT] notificationId={} | attempt={}/{} (totalAttempt={}) | to={}",
                         notificationId, attempt, maxEmailRetries, attemptsMade, toEmail);
                 try {
-                    MailjetEmailSender.MailjetSendResult result =
-                            mailjetEmailSender.sendHtmlEmailDetailed(toEmail, subject, htmlBody, textBody);
+                    GoogleAppsScriptEmailSender.EmailSendResult result =
+                            emailSender.sendHtmlEmailDetailed(toEmail, subject, htmlBody);
+                    if (!result.success()) {
+                        throw new GoogleAppsScriptEmailSender.EmailDeliveryException(
+                                result.requestId(),
+                                "Google Apps Script n'a pas confirmé success=true",
+                                result.httpStatus(),
+                                false,
+                                GoogleAppsScriptEmailSender.EmailErrorType.SCRIPT_EXECUTION_ERROR
+                        );
+                    }
                     notif.setEmailAttempts(attemptsMade);
                     notif.setEmailStatus(EmailStatus.SENT);
                     notif.setEmailSentAt(LocalDateTime.now());
                     notif.setEmailError(null);
                     Notification sentNotif = notificationRepository.save(notif);
-                    log.info("[EMAIL SENT] Notification [{}] envoyée via Mailjet (httpStatus={}, messageStatus={}, id={}) à <{}> (tentative {})",
-                            notificationId, result.httpStatus(), result.messageStatus(), result.messageId(), toEmail, attemptsMade);
+                    log.info("[EMAIL SENT] Notification [{}] envoyée via Google Apps Script (requestId={}, httpStatus={}, message={}) à <{}> (tentative {})",
+                            notificationId, result.requestId(), result.httpStatus(), result.providerMessage(), toEmail, attemptsMade);
                     return sentNotif;
                 } catch (Exception e) {
                     lastError = e;
-                    String errType = (e instanceof MailjetEmailSender.MailjetDeliveryException mde)
-                            ? mde.getErrorType().name()
+                    String errType = (e instanceof GoogleAppsScriptEmailSender.EmailDeliveryException ede)
+                            ? ede.getErrorType().name()
                             : e.getClass().getSimpleName();
-                    boolean retryable = (e instanceof MailjetEmailSender.MailjetDeliveryException mde) && mde.isRetryable();
-                    String sanitized = mailjetEmailSender.sanitizeErrorMessage(e);
+                    boolean retryable = (e instanceof GoogleAppsScriptEmailSender.EmailDeliveryException ede) && ede.isRetryable();
+                    String sanitized = emailSender.sanitizeErrorMessage(e);
 
                     if (!retryable || attempt == maxEmailRetries) {
                         log.error("[EMAIL ATTEMPT FAILED] notificationId={} | attempt={}/{} | errorType={} | retryable={} | to={} | detail={}",
@@ -213,8 +221,8 @@ public class NotificationService {
                                 notificationId, attempt, maxEmailRetries, errType, toEmail, sanitized);
                     }
 
-                    // Do not waste retry attempts on non-retryable configuration/auth/validation errors
-                    if (e instanceof MailjetEmailSender.MailjetDeliveryException mde && !mde.isRetryable()) {
+                    // Do not waste retry attempts on non-retryable configuration/auth/validation errors or ambiguous timeouts
+                    if (e instanceof GoogleAppsScriptEmailSender.EmailDeliveryException ede && !ede.isRetryable()) {
                         break;
                     }
                     if (e instanceof IllegalStateException) {
@@ -223,7 +231,7 @@ public class NotificationService {
                 }
             }
 
-            String sanitizedError = mailjetEmailSender.sanitizeErrorMessage(lastError);
+            String sanitizedError = emailSender.sanitizeErrorMessage(lastError);
             notif.setEmailAttempts(attemptsMade);
             notif.setEmailStatus(EmailStatus.FAILED);
             notif.setEmailError(sanitizedError);
@@ -271,23 +279,23 @@ public class NotificationService {
     }
 
     /**
-     * Sends a single Mailjet HTTPS API smoke-test email to MAIL_TEST_TO (or the caller's resolved email)
+     * Sends a single Google Apps Script + Gmail smoke-test email to EMAIL_TEST_TO (or the caller's resolved email)
      * without broadcasting to other registered users.
      */
     public Notification sendSmokeTestEmail(String callerUid, String configuredTestTo) {
         String targetEmail = (configuredTestTo != null && !configuredTestTo.isBlank())
                 ? configuredTestTo.trim()
-                : (!this.mailTestTo.isEmpty() ? this.mailTestTo : userEmailResolver.resolveEmailByUid(callerUid).orElse(""));
+                : (!this.emailTestTo.isEmpty() ? this.emailTestTo : userEmailResolver.resolveEmailByUid(callerUid).orElse(""));
 
-        log.info("[MAILJET SMOKE TEST REQUESTED] callerUid={} | to={} | mailjetConfigured={}",
-                callerUid, targetEmail.isEmpty() ? "<vide>" : targetEmail, mailjetEmailSender.isConfigured());
+        log.info("[EMAIL SMOKE TEST REQUESTED] callerUid={} | to={} | googleScriptConfigured={}",
+                callerUid, targetEmail.isEmpty() ? "<vide>" : targetEmail, emailSender.isConfigured());
 
         Notification probe = new Notification();
         probe.setUtilisateurId(callerUid);
-        probe.setNomClasse("Vérification Mailjet");
+        probe.setNomClasse("Vérification Google Apps Script");
         probe.setType(TypeNotification.NOUVELLE_ANNONCE);
-        probe.setTitre("Test de livraison email ClassLink (Mailjet)");
-        probe.setMessage("Cet email confirme que l'envoi HTTPS via l'API Mailjet de ClassLink fonctionne.");
+        probe.setTitre("Test de livraison email ClassLink (Gmail)");
+        probe.setMessage("Cet email confirme que l'envoi HTTPS via Google Apps Script + Gmail de ClassLink fonctionne.");
         probe.setLienCible("/notifications");
         probe.setDateCreation(LocalDateTime.now());
         probe.setDestinataireEmail(targetEmail);
@@ -295,32 +303,31 @@ public class NotificationService {
 
         if (!userEmailResolver.isValidEmail(targetEmail)) {
             probe.setEmailStatus(EmailStatus.FAILED);
-            probe.setEmailError("Destinataire MAIL_TEST_TO manquant ou invalide");
-            log.warn("[MAILJET SMOKE TEST FAILED] Destinataire MAIL_TEST_TO manquant ou invalide (callerUid={})", callerUid);
+            probe.setEmailError("Destinataire EMAIL_TEST_TO manquant ou invalide");
+            log.warn("[EMAIL SMOKE TEST FAILED] Destinataire EMAIL_TEST_TO manquant ou invalide (callerUid={})", callerUid);
             return probe;
         }
 
         String recipientName = userEmailResolver.resolveDisplayNameByUid(callerUid);
         String subject = emailTemplateService.buildSubject(probe);
         String htmlBody = emailTemplateService.buildHtmlEmail(probe, recipientName, frontendUrl);
-        String textBody = emailTemplateService.buildPlainTextEmail(probe, recipientName, frontendUrl);
 
         try {
-            MailjetEmailSender.MailjetSendResult result =
-                    mailjetEmailSender.sendHtmlEmailDetailed(targetEmail, subject, htmlBody, textBody);
+            GoogleAppsScriptEmailSender.EmailSendResult result =
+                    emailSender.sendHtmlEmailDetailed(targetEmail, subject, htmlBody);
             probe.setEmailStatus(EmailStatus.SENT);
             probe.setEmailSentAt(LocalDateTime.now());
             probe.setEmailError(null);
-            log.info("[MAILJET SMOKE TEST SENT] Email de test accepté par Mailjet (httpStatus={}, status={}, id={}) pour <{}>",
-                    result.httpStatus(), result.messageStatus(), result.messageId(), targetEmail);
+            log.info("[EMAIL SMOKE TEST SENT] Email accepté par Google Apps Script (requestId={}, httpStatus={}, message={}) pour <{}>",
+                    result.requestId(), result.httpStatus(), result.providerMessage(), targetEmail);
         } catch (Exception e) {
-            String sanitized = mailjetEmailSender.sanitizeErrorMessage(e);
-            String errorType = (e instanceof MailjetEmailSender.MailjetDeliveryException mde)
-                    ? mde.getErrorType().name()
+            String sanitized = emailSender.sanitizeErrorMessage(e);
+            String errorType = (e instanceof GoogleAppsScriptEmailSender.EmailDeliveryException ede)
+                    ? ede.getErrorType().name()
                     : e.getClass().getSimpleName();
             probe.setEmailStatus(EmailStatus.FAILED);
             probe.setEmailError(sanitized);
-            log.error("[MAILJET SMOKE TEST FAILED] errorType={} | to={} | detail={}", errorType, targetEmail, sanitized);
+            log.error("[EMAIL SMOKE TEST FAILED] errorType={} | to={} | detail={}", errorType, targetEmail, sanitized);
         }
         return probe;
     }

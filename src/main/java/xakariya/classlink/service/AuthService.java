@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Authentication itself (email/password, tokens) is delegated to Firebase Authentication.
  * This service manages the application-side user profile, keyed by the Firebase uid,
- * and sends transactional welcome / password-reset emails through Mailjet.
+ * and sends transactional welcome / password-reset emails through Google Apps Script + Gmail.
  */
 @Service
 public class AuthService {
@@ -30,7 +30,7 @@ public class AuthService {
 
     private final UtilisateurRepository utilisateurRepository;
     private final PreferenceNotificationRepository preferenceRepository;
-    private final MailjetEmailSender mailjetEmailSender;
+    private final GoogleAppsScriptEmailSender emailSender;
     private final EmailTemplateService emailTemplateService;
     private final String frontendUrl;
     private final ConcurrentHashMap<String, Instant> passwordResetCooldowns = new ConcurrentHashMap<>();
@@ -38,12 +38,12 @@ public class AuthService {
     @Autowired
     public AuthService(UtilisateurRepository utilisateurRepository,
                        PreferenceNotificationRepository preferenceRepository,
-                       MailjetEmailSender mailjetEmailSender,
+                       GoogleAppsScriptEmailSender emailSender,
                        EmailTemplateService emailTemplateService,
                        @Value("${app.frontend-url:http://localhost:4200}") String frontendUrl) {
         this.utilisateurRepository = utilisateurRepository;
         this.preferenceRepository = preferenceRepository;
-        this.mailjetEmailSender = mailjetEmailSender;
+        this.emailSender = emailSender;
         this.emailTemplateService = emailTemplateService;
         this.frontendUrl = frontendUrl != null ? frontendUrl.trim() : "http://localhost:4200";
     }
@@ -83,54 +83,53 @@ public class AuthService {
     }
 
     private void sendWelcomeEmailIfPossible(Utilisateur user) {
-        if (mailjetEmailSender == null || emailTemplateService == null) {
-            log.debug("[AUTH EMAIL] MailjetEmailSender non injecté (constructeur legacy), email de bienvenue ignoré.");
+        if (emailSender == null || emailTemplateService == null) {
+            log.debug("[AUTH EMAIL] GoogleAppsScriptEmailSender non injecté (constructeur legacy), email de bienvenue ignoré.");
             return;
         }
         String toEmail = user.getEmail();
-        if (!mailjetEmailSender.isValidRecipientEmail(toEmail)) {
+        if (!emailSender.isValidRecipientEmail(toEmail)) {
             log.warn("[AUTH EMAIL] Inscription uid={} sans adresse email valide ('{}'), email de bienvenue ignoré.",
                     user.getId(), toEmail);
             return;
         }
 
-        log.info("[AUTH EMAIL] Registration welcome email requested | uid={} | to={} | mailjetConfigured={}",
-                user.getId(), toEmail, mailjetEmailSender.isConfigured());
+        log.info("[AUTH EMAIL] Registration welcome email requested | uid={} | to={} | configured={}",
+                user.getId(), toEmail, emailSender.isConfigured());
         try {
             String subject = emailTemplateService.buildWelcomeSubject();
             String html = emailTemplateService.buildWelcomeHtmlEmail(user.getNomComplet(), frontendUrl);
-            String text = emailTemplateService.buildWelcomePlainTextEmail(user.getNomComplet(), frontendUrl);
-            MailjetEmailSender.MailjetSendResult result =
-                    mailjetEmailSender.sendHtmlEmailDetailed(toEmail, subject, html, text);
-            log.info("[AUTH EMAIL SENT] Welcome email accepté par Mailjet (id={}, status={}) pour uid={} <{}>",
-                    result.messageId(), result.messageStatus(), user.getId(), toEmail);
-        } catch (MailjetEmailSender.MailjetDeliveryException e) {
-            log.error("[AUTH EMAIL FAILED] Welcome email échoué pour uid={} <{}> | errorType={} | httpStatus={} | detail={}",
-                    user.getId(), toEmail, e.getErrorType(), e.getStatusCode(),
-                    mailjetEmailSender.sanitizeErrorMessage(e));
+            GoogleAppsScriptEmailSender.EmailSendResult result =
+                    emailSender.sendHtmlEmailWithRetry(toEmail, subject, html);
+            log.info("[AUTH EMAIL SENT] Welcome email accepté (requestId={}, httpStatus={}, message={}) pour uid={} <{}>",
+                    result.requestId(), result.httpStatus(), result.providerMessage(), user.getId(), toEmail);
+        } catch (GoogleAppsScriptEmailSender.EmailDeliveryException e) {
+            log.error("[AUTH EMAIL FAILED] Welcome email échoué pour uid={} <{}> | requestId={} | errorType={} | httpStatus={} | detail={}",
+                    user.getId(), toEmail, e.getRequestId(), e.getErrorType(), e.getStatusCode(),
+                    emailSender.sanitizeErrorMessage(e));
         } catch (Exception e) {
             log.error("[AUTH EMAIL FAILED] Erreur inattendue lors de l'envoi welcome email pour uid={} <{}> : {}",
-                    user.getId(), toEmail, mailjetEmailSender.sanitizeErrorMessage(e));
+                    user.getId(), toEmail, emailSender.sanitizeErrorMessage(e));
         }
     }
 
     /**
-     * Sends a password-reset confirmation / assistance email through Mailjet when the email belongs
+     * Sends a password-reset assistance email through Google Apps Script + Gmail when the email belongs
      * to a registered ClassLink profile (never acts as an open relay and never leaks account existence).
      *
-     * @return true if Mailjet accepted the email, false if skipped (unknown account or cooldown)
+     * @return true if Google Apps Script confirmed email acceptance, false if skipped or failed
      */
     public boolean requestPasswordReset(String rawEmail) {
         if (rawEmail == null || rawEmail.isBlank()) {
             throw new IllegalArgumentException("L'adresse email est requise");
         }
         String normalizedEmail = rawEmail.trim().toLowerCase();
-        if (mailjetEmailSender != null && !mailjetEmailSender.isValidRecipientEmail(normalizedEmail)) {
+        if (emailSender != null && !emailSender.isValidRecipientEmail(normalizedEmail)) {
             throw new IllegalArgumentException("Adresse email invalide");
         }
 
-        boolean configured = mailjetEmailSender != null && mailjetEmailSender.isConfigured();
-        log.info("[PASSWORD RESET] Email requested | to={} | mailjetConfigured={}", normalizedEmail, configured);
+        boolean configured = emailSender != null && emailSender.isConfigured();
+        log.info("[PASSWORD RESET] Email requested | to={} | configured={}", normalizedEmail, configured);
 
         Optional<Utilisateur> userOpt = utilisateurRepository.findByEmail(normalizedEmail);
         if (userOpt.isEmpty()) {
@@ -146,8 +145,8 @@ public class AuthService {
             return false;
         }
 
-        if (mailjetEmailSender == null) {
-            log.error("[PASSWORD RESET FAILED] MailjetEmailSender non configuré pour <{}>.", normalizedEmail);
+        if (emailSender == null) {
+            log.error("[PASSWORD RESET FAILED] GoogleAppsScriptEmailSender non configuré pour <{}>.", normalizedEmail);
             return false;
         }
 
@@ -155,23 +154,22 @@ public class AuthService {
         String recipientName = !user.getNomComplet().isBlank() ? user.getNomComplet() : "Utilisateur";
         String subject = emailTemplateService.buildPasswordResetSubject();
         String html = emailTemplateService.buildPasswordResetHtmlEmail(recipientName, frontendUrl);
-        String text = emailTemplateService.buildPasswordResetPlainTextEmail(recipientName, frontendUrl);
 
         try {
-            MailjetEmailSender.MailjetSendResult result =
-                    mailjetEmailSender.sendHtmlEmailDetailed(normalizedEmail, subject, html, text);
+            GoogleAppsScriptEmailSender.EmailSendResult result =
+                    emailSender.sendHtmlEmailWithRetry(normalizedEmail, subject, html);
             passwordResetCooldowns.put(normalizedEmail, now);
-            log.info("[PASSWORD RESET SENT] Email accepté par Mailjet (id={}, httpStatus={}) pour <{}>",
-                    result.messageId(), result.httpStatus(), normalizedEmail);
+            log.info("[PASSWORD RESET SENT] Email accepté (requestId={}, httpStatus={}, message={}) pour <{}>",
+                    result.requestId(), result.httpStatus(), result.providerMessage(), normalizedEmail);
             return true;
-        } catch (MailjetEmailSender.MailjetDeliveryException e) {
-            log.error("[PASSWORD RESET FAILED] Échec Mailjet pour <{}> | errorType={} | httpStatus={} | detail={}",
-                    normalizedEmail, e.getErrorType(), e.getStatusCode(),
-                    mailjetEmailSender.sanitizeErrorMessage(e));
+        } catch (GoogleAppsScriptEmailSender.EmailDeliveryException e) {
+            log.error("[PASSWORD RESET FAILED] Échec Google Apps Script pour <{}> | requestId={} | errorType={} | httpStatus={} | detail={}",
+                    normalizedEmail, e.getRequestId(), e.getErrorType(), e.getStatusCode(),
+                    emailSender.sanitizeErrorMessage(e));
             return false;
         } catch (Exception e) {
             log.error("[PASSWORD RESET FAILED] Erreur inattendue pour <{}> : {}",
-                    normalizedEmail, mailjetEmailSender.sanitizeErrorMessage(e));
+                    normalizedEmail, emailSender.sanitizeErrorMessage(e));
             return false;
         }
     }

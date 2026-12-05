@@ -151,20 +151,18 @@ public class EmailTemplateService {
     }
 
     public String buildTestSubject() {
-        return "[ClassLink] Test de configuration Mailjet";
+        return "[ClassLink] Test d'envoi email (Google Apps Script + Gmail)";
     }
 
-    public String buildTestHtmlEmail(String recipientEmail, String senderEmail) {
+    public String buildTestHtmlEmail(String recipientEmail) {
         String safeRecipient = escapeHtml(recipientEmail != null ? recipientEmail : "");
-        String safeSender = escapeHtml(senderEmail != null ? senderEmail : "");
         String safeDate = escapeHtml(LocalDateTime.now().format(DATE_FORMATTER));
         return wrapEmailDocument(
                 buildTestSubject(),
                 "Diagnostic",
-                "<h1 style=\"margin:0 0 14px 0;font-size:19px;line-height:1.35;font-weight:800;color:#182033;\">Test d'envoi Mailjet réussi</h1>"
+                "<h1 style=\"margin:0 0 14px 0;font-size:19px;line-height:1.35;font-weight:800;color:#182033;\">Test d'envoi Google Apps Script + Gmail réussi</h1>"
                         + "<div style=\"background-color:#f8faff;border-left:4px solid #2454d6;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#334155;\">"
-                        + "Cet email confirme que le backend ClassLink a envoyé une requête valide à l'API Mailjet v3.1 (HTTPS port 443).<br/><br/>"
-                        + "<strong>Expéditeur :</strong> " + safeSender + "<br/>"
+                        + "Cet email confirme que le backend ClassLink a envoyé une requête valide au Web App Google Apps Script via Gmail (HTTPS port 443).<br/><br/>"
                         + "<strong>Destinataire :</strong> " + safeRecipient + "<br/>"
                         + "<strong>Date serveur :</strong> " + safeDate
                         + "</div>",
@@ -172,14 +170,13 @@ public class EmailTemplateService {
         );
     }
 
-    public String buildTestPlainTextEmail(String recipientEmail, String senderEmail) {
+    public String buildTestPlainTextEmail(String recipientEmail) {
         String dateStr = LocalDateTime.now().format(DATE_FORMATTER);
-        return "Test d'envoi Mailjet ClassLink\n"
+        return "Test d'envoi Google Apps Script + Gmail ClassLink\n"
                 + "----------------------------------------\n"
-                + "Expéditeur : " + (senderEmail != null ? senderEmail : "") + "\n"
                 + "Destinataire : " + (recipientEmail != null ? recipientEmail : "") + "\n"
                 + "Date serveur : " + dateStr + "\n\n"
-                + "Cet email confirme que le backend ClassLink communique avec l'API Mailjet v3.1 over HTTPS.\n";
+                + "Cet email confirme que le backend ClassLink communique avec Google Apps Script + Gmail over HTTPS.\n";
     }
 
     private static String normalizeBaseUrl(String frontendBaseUrl) {

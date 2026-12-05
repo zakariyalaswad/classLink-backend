@@ -19,7 +19,7 @@ public class NotificationController {
     private final String mailTestTo;
 
     public NotificationController(NotificationService notificationService,
-                                  @Value("${app.mail.test-to:}") String mailTestTo) {
+                                  @Value("${app.email.test-to:}") String mailTestTo) {
         this.notificationService = notificationService;
         this.mailTestTo = mailTestTo != null ? mailTestTo.trim() : "";
     }

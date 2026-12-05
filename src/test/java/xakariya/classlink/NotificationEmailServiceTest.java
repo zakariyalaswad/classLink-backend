@@ -21,6 +21,7 @@ import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -31,18 +32,18 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive unit, mocked-HTTPS, and embedded-HTTP integration tests for ClassLink notifications
- * and Mailjet Send API v3.1 HTTPS delivery:
- * 1. Notification creation & DocumentStore persistence
- * 2. Recipient email resolution (Utilisateur DB, Inscription fallback, Firebase Auth UID provider)
- * 3. Successful HTTPS API delivery to https://api.mailjet.com/v3.1/send (port 443)
+ * Comprehensive unit, mocked-HTTPS, and embedded-HTTP integration tests for ClassLink emails
+ * via Google Apps Script + Gmail:
+ * 1. Correct JSON payload (secret, to, subject, html) & Content-Type header
+ * 2. Successful JSON response handling and notification persistence
+ * 3. Recipient email resolution (Utilisateur DB, Inscription fallback, Firebase Auth UID provider)
  * 4. Missing & invalid recipient email handling
- * 5. HTTP error handling: missing secret key, invalid API key (401/403), invalid sender (local + 400/200-error), rate limits (429), 5xx, network/timeout
- * 6. API key / Secret key / Basic token sanitization (never leaked in errors or logs)
- * 7. Duplicate-send protection & retry behavior without duplicate notifications
- * 8. Notification persistence when email delivery fails
- * 9. Smoke-test email delivery via Mailjet (MAIL_TEST_TO)
- * 10. Real Java HttpClient integration test against an embedded HTTP server
+ * 5. Unauthorized, missing secret, malformed JSON, HTML login page, quota, and script execution errors
+ * 6. Secret sanitization (never leaked in errors, logs, or toString)
+ * 7. Connect timeout vs ambiguous post-connect timeout (no blind duplicate retry) & transient retry recovery
+ * 8. Redirect handling (mocked 302 -> GET & real embedded HttpServer 302 -> GET with Java HttpClient)
+ * 9. Duplicate-send protection & manual retry behavior without duplicate notifications
+ * 10. Registration, forgot-password, and publication notification email workflows
  */
 class NotificationEmailServiceTest {
 
@@ -75,54 +76,59 @@ class NotificationEmailServiceTest {
         return utilisateurRepository.save(u);
     }
 
-    record CapturedRequest(URI uri, Map<String, String> headers, String jsonBody) {}
+    record CapturedRequest(String method, URI uri, Map<String, String> headers, String jsonBody) {}
 
-    /** Mocked HTTPS transport capturing every request sent to https://api.mailjet.com/v3.1/send. */
-    static class MockMailjetHttpTransport implements MailjetEmailSender.HttpTransport {
+    /** Mocked HTTPS transport capturing every request sent to Google Apps Script. */
+    static class MockAppsScriptTransport implements GoogleAppsScriptEmailSender.HttpTransport {
         final List<CapturedRequest> requests = new CopyOnWriteArrayList<>();
         final AtomicInteger callCount = new AtomicInteger(0);
-        volatile MailjetEmailSender.HttpTransport delegate =
-                (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
+        volatile GoogleAppsScriptEmailSender.HttpTransport delegate =
+                (method, uri, headers, body) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
                         200,
-                        "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"to@classlink.test\",\"MessageID\":123456789}]}]}"
+                        "{\"success\":true,\"message\":\"Email sent\"}"
                 );
 
         @Override
-        public MailjetEmailSender.HttpExchangeResult execute(URI uri, Map<String, String> headers, String jsonBody)
+        public GoogleAppsScriptEmailSender.HttpExchangeResult execute(String method,
+                                                                      URI uri,
+                                                                      Map<String, String> headers,
+                                                                      String jsonBody)
                 throws IOException, InterruptedException {
             callCount.incrementAndGet();
-            requests.add(new CapturedRequest(uri, new LinkedHashMap<>(headers), jsonBody));
-            return delegate.execute(uri, headers, jsonBody);
+            requests.add(new CapturedRequest(method, uri, new LinkedHashMap<>(headers), jsonBody));
+            return delegate.execute(method, uri, headers, jsonBody);
         }
-    }
-
-    private static String basicAuth(String apiKey, String secretKey) {
-        return "Basic " + Base64.getEncoder().encodeToString((apiKey + ":" + secretKey).getBytes(StandardCharsets.UTF_8));
     }
 
     @Test
     void enforcesHttpsEndpointForNonLoopbackHosts() {
         assertThrows(IllegalArgumentException.class, () ->
-                new MailjetEmailSender("mj_test_api_key", "mj_test_secret_key", "noreply@classlink.test", "http://api.mailjet.com/v3.1/send", null)
+                new GoogleAppsScriptEmailSender(
+                        "http://script.google.com/macros/s/test/exec",
+                        "secret-123",
+                        15000,
+                        2,
+                        null
+                )
         );
     }
 
     @Test
-    void createsNotificationPersistsInStoreAndDeliversEmailOverHttpsToMailjetApi() throws Exception {
+    void createsNotificationPersistsInStoreAndDeliversEmailViaGoogleAppsScript() throws Exception {
         saveUser("teacher-1", "Alice", "Durand", "alice.teacher@classlink.test");
         saveUser("student-1", "Bob", "Martin", "bob.student@classlink.test");
 
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-        MailjetEmailSender sender = new MailjetEmailSender(
-                "mj_live_apiKey123",
-                "mj_live_secretKey456",
-                "noreply@classlink.edu",
-                MailjetEmailSender.DEFAULT_MAILJET_API_URL,
+        MockAppsScriptTransport transport = new MockAppsScriptTransport();
+        GoogleAppsScriptEmailSender sender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL,
+                "gas_live_secret_123",
+                15000,
+                2,
                 transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, sender, "https://classlink.onrender.com", 2
+                emailTemplateService, sender, "https://classlink-ftd.onrender.com", 2
         );
 
         Notification created = service.envoyerNotification(
@@ -149,30 +155,24 @@ class NotificationEmailServiceTest {
 
         assertEquals(1, transport.requests.size());
         CapturedRequest req = transport.requests.get(0);
+        assertEquals("POST", req.method());
         assertEquals("https", req.uri().getScheme());
-        assertEquals("api.mailjet.com", req.uri().getHost());
-        assertEquals(-1, req.uri().getPort()); // Default HTTPS port 443
-        assertEquals("/v3.1/send", req.uri().getPath());
-        assertEquals(basicAuth("mj_live_apiKey123", "mj_live_secretKey456"), req.headers().get("Authorization"));
+        assertEquals("script.google.com", req.uri().getHost());
         assertEquals("application/json", req.headers().get("Content-Type"));
 
         JsonNode payload = mapper.readTree(req.jsonBody());
-        JsonNode msg = payload.get("Messages").get(0);
-        assertEquals("noreply@classlink.edu", msg.get("From").get("Email").asText());
-        assertEquals("ClassLink", msg.get("From").get("Name").asText());
-        assertEquals("bob.student@classlink.test", msg.get("To").get(0).get("Email").asText());
+        assertEquals("gas_live_secret_123", payload.get("secret").asText());
+        assertEquals("bob.student@classlink.test", payload.get("to").asText());
         assertEquals("[ClassLink - Architecture Logicielle] Nouveau devoir : TP Spring <script>alert(1)</script>",
-                msg.get("Subject").asText());
+                payload.get("subject").asText());
 
-        String html = msg.get("HTMLPart").asText();
-        String text = msg.get("TextPart").asText();
+        String html = payload.get("html").asText();
         assertTrue(html.contains("ClassLink"));
         assertTrue(html.contains("Bob Martin"));
         assertTrue(html.contains("Architecture Logicielle"));
         assertTrue(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assertFalse(html.contains("<script>alert(1)</script>"));
-        assertTrue(html.contains("https://classlink.onrender.com/classes/class-101?tab=WORK"));
-        assertTrue(text.contains("https://classlink.onrender.com/classes/class-101?tab=WORK"));
+        assertTrue(html.contains("https://classlink-ftd.onrender.com/classes/class-101?tab=WORK"));
     }
 
     @Test
@@ -206,9 +206,9 @@ class NotificationEmailServiceTest {
         saveUser("uid-no-email", "Sans", "Email", "");
         saveUser("uid-bad-email", "Bad", "Email", "not-an-email@@bad..com");
 
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-        MailjetEmailSender sender = new MailjetEmailSender(
-                "mj_test_api123", "mj_test_sec456", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        MockAppsScriptTransport transport = new MockAppsScriptTransport();
+        GoogleAppsScriptEmailSender sender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "secret-123", 15000, 2, transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -235,208 +235,218 @@ class NotificationEmailServiceTest {
     }
 
     @Test
-    void handlesInvalidApiKeyMissingSecretInvalidSenderRateLimitsAndMasksSecrets() {
+    void handlesUnauthorizedMissingSecretMalformedJsonScriptErrorsAndMasksSecrets() {
         saveUser("student-err", "Sara", "Benali", "sara@classlink.test");
+        String secretValue = "gas_SuperSecretToken987654";
 
-        String secretApiKey = "mj_SuperSecretApiKey987654";
-        String secretKey = "mj_SuperSecretPrivateKey321";
-        String basicToken = Base64.getEncoder().encodeToString((secretApiKey + ":" + secretKey).getBytes(StandardCharsets.UTF_8));
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-
-        // A. Invalid credentials (HTTP 401) echoing key/secret/token -> non-retryable + masked
-        transport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
-                401,
-                "{\"ErrorCode\":\"MJ-401\",\"ErrorMessage\":\"Invalid credentials " + secretApiKey + " / " + secretKey + " / Basic " + basicToken + "\"}"
+        // A. Missing GOOGLE_SCRIPT_SECRET -> non-retryable, zero HTTP calls
+        MockAppsScriptTransport missingSecretTransport = new MockAppsScriptTransport();
+        GoogleAppsScriptEmailSender missingSecretSender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "", 15000, 2, missingSecretTransport
         );
-        MailjetEmailSender invalidKeySender = new MailjetEmailSender(
-                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
-        );
-        NotificationService serviceWithBadKey = new NotificationService(
-                notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, invalidKeySender, "http://localhost:4200", 3
-        );
-
-        Notification authFailed = serviceWithBadKey.envoyerNotification(
-                "student-err", "c1", "Sécurité", TypeNotification.NOUVELLE_ANNONCE,
-                "Annonce Sécurité", "Contenu", "/classes/c1"
-        );
-        assertEquals(EmailStatus.FAILED, authFailed.getEmailStatus());
-        assertEquals(1, authFailed.getEmailAttempts()); // Non-retryable 401 stops after 1 attempt
-        assertFalse(authFailed.getEmailError().contains(secretApiKey));
-        assertFalse(authFailed.getEmailError().contains(secretKey));
-        assertFalse(authFailed.getEmailError().contains(basicToken));
-        assertTrue(authFailed.getEmailError().contains("***"));
-        assertFalse(invalidKeySender.toString().contains(secretApiKey));
-        assertFalse(invalidKeySender.toString().contains(secretKey));
-
-        // A2. Missing MAILJET_SECRET_KEY -> non-retryable, zero HTTP calls
-        MockMailjetHttpTransport noSecretTransport = new MockMailjetHttpTransport();
-        MailjetEmailSender missingSecretSender = new MailjetEmailSender(
-                secretApiKey, "", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, noSecretTransport
-        );
-        NotificationService serviceMissingSecret = new NotificationService(
+        assertFalse(missingSecretSender.isConfigured());
+        NotificationService missingSecretService = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
                 emailTemplateService, missingSecretSender, "http://localhost:4200", 2
         );
-        Notification missingSecretNotif = serviceMissingSecret.envoyerNotification(
+        Notification missingSecretNotif = missingSecretService.envoyerNotification(
                 "student-err", "c1", "Sécurité", TypeNotification.NOUVELLE_ANNONCE,
-                "Annonce Secret", "Contenu", "/classes/c1"
+                "Annonce Config", "Contenu", "/classes/c1"
         );
         assertEquals(EmailStatus.FAILED, missingSecretNotif.getEmailStatus());
-        assertEquals(0, noSecretTransport.callCount.get());
-        assertTrue(missingSecretNotif.getEmailError().contains("MAILJET_SECRET_KEY"));
+        assertEquals(0, missingSecretTransport.callCount.get());
+        assertTrue(missingSecretNotif.getEmailError().contains("GOOGLE_SCRIPT_SECRET"));
 
-        // B. Invalid sender address (malformed MAIL_FROM) -> non-retryable, zero HTTP calls
-        MockMailjetHttpTransport badFromTransport = new MockMailjetHttpTransport();
-        MailjetEmailSender invalidFromSender = new MailjetEmailSender(
-                secretApiKey, secretKey, "invalid-sender-format", MailjetEmailSender.DEFAULT_MAILJET_API_URL, badFromTransport
-        );
-        NotificationService serviceWithBadFrom = new NotificationService(
-                notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, invalidFromSender, "http://localhost:4200", 2
-        );
-        Notification badFromNotif = serviceWithBadFrom.envoyerNotification(
-                "student-err", "c1", "Sécurité", TypeNotification.NOUVEAU_COURS,
-                "Cours 1", "Support", "/classes/c1"
-        );
-        assertEquals(EmailStatus.FAILED, badFromNotif.getEmailStatus());
-        assertEquals(1, badFromNotif.getEmailAttempts());
-        assertEquals(0, badFromTransport.callCount.get());
-        assertTrue(badFromNotif.getEmailError().contains("MAIL_FROM"));
-
-        // C. HTTP 400 unverified sender from Mailjet -> non-retryable, notification still persisted
-        MockMailjetHttpTransport unverifiedDomainTransport = new MockMailjetHttpTransport();
-        unverifiedDomainTransport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
-                400,
-                "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorCode\":\"send-0008\",\"ErrorMessage\":\"Sender email address is not validated.\"}]}]}"
-        );
-        MailjetEmailSender unverifiedSender = new MailjetEmailSender(
-                secretApiKey, secretKey, "sender@gmail.com", MailjetEmailSender.DEFAULT_MAILJET_API_URL, unverifiedDomainTransport
-        );
-        NotificationService serviceUnverified = new NotificationService(
-                notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, unverifiedSender, "http://localhost:4200", 2
-        );
-        Notification domainFailed = serviceUnverified.envoyerNotification(
-                "student-err", "c1", "Sécurité", TypeNotification.NOUVEAU_COURS,
-                "Cours 2", "Support", "/classes/c1"
-        );
-        assertEquals(EmailStatus.FAILED, domainFailed.getEmailStatus());
-        assertEquals(1, domainFailed.getEmailAttempts());
-        assertTrue(domainFailed.getEmailError().contains("400"));
-        assertTrue(domainFailed.getEmailError().contains("send-0008"));
-
-        // C2. HTTP 200 with per-message Status=error -> non-retryable FAILED
-        MockMailjetHttpTransport messageErrorTransport = new MockMailjetHttpTransport();
-        messageErrorTransport.delegate = (uri, headers, body) -> new MailjetEmailSender.HttpExchangeResult(
+        // B. Unauthorized response from Google Apps Script -> INVALID_SECRET, non-retryable, secret masked
+        MockAppsScriptTransport authTransport = new MockAppsScriptTransport();
+        authTransport.delegate = (method, uri, headers, body) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
                 200,
-                "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorCode\":\"MJ-001\",\"ErrorMessage\":\"Blocked recipient\"}]}]}"
+                "{\"success\":false,\"message\":\"Unauthorized for secret " + secretValue + "\"}"
         );
-        MailjetEmailSender msgErrSender = new MailjetEmailSender(
-                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, messageErrorTransport
+        GoogleAppsScriptEmailSender sender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, secretValue, 15000, 3, authTransport
         );
-        NotificationService msgErrService = new NotificationService(
+        NotificationService authFailService = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, msgErrSender, "http://localhost:4200", 2
+                emailTemplateService, sender, "http://localhost:4200", 3
         );
-        Notification msgErrNotif = msgErrService.envoyerNotification(
-                "student-err", "c1", "Sécurité", TypeNotification.NOUVEAU_COURS,
-                "Cours 3", "Support", "/classes/c1"
+        Notification authFailed = authFailService.envoyerNotification(
+                "student-err", "c1", "Sécurité", TypeNotification.NOUVELLE_ANNONCE,
+                "Annonce Auth", "Contenu", "/classes/c1"
         );
-        assertEquals(EmailStatus.FAILED, msgErrNotif.getEmailStatus());
-        assertEquals(1, msgErrNotif.getEmailAttempts());
-        assertTrue(msgErrNotif.getEmailError().contains("MJ-001"));
+        assertEquals(EmailStatus.FAILED, authFailed.getEmailStatus());
+        assertEquals(1, authFailed.getEmailAttempts()); // Non-retryable
+        assertFalse(authFailed.getEmailError().contains(secretValue));
+        assertTrue(authFailed.getEmailError().contains("INVALID_SECRET"));
+        assertTrue(authFailed.getEmailError().contains("***"));
+        assertFalse(sender.toString().contains(secretValue));
 
-        // D. HTTP 429 rate limit on attempt 1 -> automatic retry succeeds on attempt 2!
-        MockMailjetHttpTransport rateLimitTransport = new MockMailjetHttpTransport();
-        AtomicInteger rlAttempt = new AtomicInteger(0);
-        rateLimitTransport.delegate = (uri, headers, body) -> {
-            if (rlAttempt.incrementAndGet() == 1) {
-                return new MailjetEmailSender.HttpExchangeResult(
-                        429,
-                        "{\"ErrorCode\":\"MJ-429\",\"ErrorMessage\":\"Too many requests\"}"
-                );
-            }
-            return new MailjetEmailSender.HttpExchangeResult(
-                    200,
-                    "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"sara@classlink.test\",\"MessageID\":999001}]}]}"
-            );
-        };
-        MailjetEmailSender rlSender = new MailjetEmailSender(
-                secretApiKey, secretKey, "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, rateLimitTransport
+        // C. Malformed JSON, empty 200, missing success boolean, and HTML sign-in page
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(200, "not-json");
+        GoogleAppsScriptEmailSender.EmailDeliveryException exMalformed = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
         );
-        NotificationService rlService = new NotificationService(
-                notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, rlSender, "http://localhost:4200", 2
-        );
-        Notification recoveredFrom429 = rlService.envoyerNotification(
-                "student-err", "c1", "Sécurité", TypeNotification.NOTE_PUBLIEE,
-                "Note", "19/20", "/classes/c1"
-        );
-        assertEquals(EmailStatus.SENT, recoveredFrom429.getEmailStatus());
-        assertEquals(2, recoveredFrom429.getEmailAttempts());
-        assertEquals(2, rateLimitTransport.callCount.get());
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.UNEXPECTED_RESPONSE_FORMAT, exMalformed.getErrorType());
 
-        // All 6 notifications remain persisted in the store
-        assertEquals(6, notificationRepository.findByUtilisateurId("student-err").size());
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(200, "");
+        GoogleAppsScriptEmailSender.EmailDeliveryException exEmpty = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.UNEXPECTED_RESPONSE_FORMAT, exEmpty.getErrorType());
+
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(200, "{\"message\":\"ok\"}");
+        GoogleAppsScriptEmailSender.EmailDeliveryException exNoBool = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.UNEXPECTED_RESPONSE_FORMAT, exNoBool.getErrorType());
+
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "<html><body>Sign in - accounts.google.com/ServiceLogin</body></html>"
+        );
+        GoogleAppsScriptEmailSender.EmailDeliveryException exHtmlAuth = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.SCRIPT_AUTHORIZATION_ERROR, exHtmlAuth.getErrorType());
+
+        // D. Script execution errors: Missing email fields, Gmail quota exceeded, generic error
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "{\"success\":false,\"message\":\"Missing email fields\"}"
+        );
+        GoogleAppsScriptEmailSender.EmailDeliveryException exFields = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.MISSING_EMAIL_FIELDS, exFields.getErrorType());
+
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "{\"success\":false,\"message\":\"Service invoked too many times for one day: email.\"}"
+        );
+        GoogleAppsScriptEmailSender.EmailDeliveryException exQuota = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.GMAIL_QUOTA_EXCEEDED, exQuota.getErrorType());
+
+        authTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "{\"success\":false,\"message\":\"Unexpected MailApp failure\"}"
+        );
+        GoogleAppsScriptEmailSender.EmailDeliveryException exScript = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> sender.sendHtmlEmailWithRetry("sara@classlink.test", "Subj", "<p>Hi</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.SCRIPT_EXECUTION_ERROR, exScript.getErrorType());
     }
 
     @Test
-    void handlesNetworkFailuresSupportsManualRetryAndPreventsDuplicateSends() {
+    void handlesTimeoutsTransientRetriesRedirectHandlingAndDuplicateProtection() {
         saveUser("student-retry", "Lucas", "Bernard", "lucas@classlink.test");
 
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-        transport.delegate = (uri, headers, body) -> {
-            throw new HttpTimeoutException("HTTPS connection timed out");
+        // A. Ambiguous post-connect HttpTimeoutException is NOT blindly retried (prevents duplicate emails)
+        MockAppsScriptTransport timeoutTransport = new MockAppsScriptTransport();
+        timeoutTransport.delegate = (m, u, h, b) -> {
+            throw new HttpTimeoutException("Read timed out after POST");
         };
-
-        MailjetEmailSender sender = new MailjetEmailSender(
-                "mj_test_retryApi", "mj_test_retrySecret", "ClassLink <noreply@classlink.edu>", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        GoogleAppsScriptEmailSender timeoutSender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "secret-retry", 15000, 3, timeoutTransport
         );
-        NotificationService service = new NotificationService(
+        NotificationService timeoutService = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
-                emailTemplateService, sender, "http://localhost:4200", 2
+                emailTemplateService, timeoutSender, "http://localhost:4200", 3
         );
-
-        Notification failed = service.envoyerNotification(
+        Notification timedOut = timeoutService.envoyerNotification(
                 "student-retry", "c1", "Physique", TypeNotification.NOTE_PUBLIEE,
                 "Note publiée", "Votre note est 18/20", "/classes/c1?tab=GRADES"
         );
+        assertEquals(EmailStatus.FAILED, timedOut.getEmailStatus());
+        assertEquals(1, timedOut.getEmailAttempts()); // Stopped after 1 attempt to prevent duplicate send
+        assertEquals(1, timeoutTransport.callCount.get());
 
-        assertNotNull(failed);
-        assertEquals(EmailStatus.FAILED, failed.getEmailStatus());
-        assertEquals(2, failed.getEmailAttempts()); // Retried maxEmailRetries (2) times
-        assertEquals(2, transport.callCount.get());
-        assertNotNull(failed.getEmailError());
-        assertEquals(1, service.consulterNotifications("student-retry").size());
-
-        // Authorization check: another user cannot retry this user's notification email
-        assertThrows(SecurityException.class, () -> service.retryFailedEmail(failed.getId(), "other-user-uid"));
-
-        // Network recovers (first ConnectException on attempt 1 of retry, then 200 OK on attempt 2!)
-        AtomicInteger recoveryStep = new AtomicInteger(0);
-        transport.delegate = (uri, headers, body) -> {
-            if (recoveryStep.incrementAndGet() == 1) {
-                throw new ConnectException("Transient network reset");
+        // B. ConnectException / HttpConnectTimeoutException / HTTP 503 ARE retried safely
+        MockAppsScriptTransport transientTransport = new MockAppsScriptTransport();
+        AtomicInteger step = new AtomicInteger(0);
+        transientTransport.delegate = (m, u, h, b) -> {
+            int n = step.incrementAndGet();
+            if (n == 1) {
+                throw new HttpConnectTimeoutException("Connect timed out");
             }
-            return new MailjetEmailSender.HttpExchangeResult(
-                    200,
-                    "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"lucas@classlink.test\",\"MessageID\":789001}]}]}"
+            if (n == 2) {
+                throw new ConnectException("Transient connection reset");
+            }
+            return new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                    200, "{\"success\":true,\"message\":\"Email sent\"}"
             );
         };
+        GoogleAppsScriptEmailSender retrySender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "secret-retry", 15000, 3, transientTransport
+        );
+        GoogleAppsScriptEmailSender.EmailSendResult recovered = retrySender.sendHtmlEmailWithRetry(
+                "lucas@classlink.test", "Test", "<p>Body</p>"
+        );
+        assertTrue(recovered.success());
+        assertEquals(3, transientTransport.callCount.get());
 
-        Notification retried = service.retryFailedEmail(failed.getId(), "student-retry");
+        // C. Mocked 302 redirect (script.google.com -> script.googleusercontent.com) switches to GET without re-POSTing secret
+        MockAppsScriptTransport redirectTransport = new MockAppsScriptTransport();
+        redirectTransport.delegate = (method, uri, headers, body) -> {
+            if ("POST".equals(method) && uri.getHost().equals("script.google.com")) {
+                return new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                        302,
+                        "",
+                        "https://script.googleusercontent.com/macros/echo?user_content_key=xyz123"
+                );
+            }
+            return new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                    200,
+                    "{\"success\":true,\"message\":\"Email sent\"}"
+            );
+        };
+        GoogleAppsScriptEmailSender redirectSender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "secret-redirect", 15000, 2, redirectTransport
+        );
+        GoogleAppsScriptEmailSender.EmailSendResult redirectResult = redirectSender.sendHtmlEmailWithRetry(
+                "lucas@classlink.test", "Redirect Test", "<p>Redirect</p>"
+        );
+        assertTrue(redirectResult.success());
+        assertEquals(2, redirectTransport.requests.size());
+        assertEquals("POST", redirectTransport.requests.get(0).method());
+        assertEquals("GET", redirectTransport.requests.get(1).method());
+        assertEquals("script.googleusercontent.com", redirectTransport.requests.get(1).uri().getHost());
+        assertNull(redirectTransport.requests.get(1).jsonBody());
+
+        // D. Redirect to accounts.google.com triggers SCRIPT_AUTHORIZATION_ERROR
+        redirectTransport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                302, "", "https://accounts.google.com/ServiceLogin"
+        );
+        GoogleAppsScriptEmailSender.EmailDeliveryException exLoginRedirect = assertThrows(
+                GoogleAppsScriptEmailSender.EmailDeliveryException.class,
+                () -> redirectSender.sendHtmlEmailWithRetry("lucas@classlink.test", "Auth Redirect", "<p>Test</p>")
+        );
+        assertEquals(GoogleAppsScriptEmailSender.EmailErrorType.SCRIPT_AUTHORIZATION_ERROR, exLoginRedirect.getErrorType());
+
+        // E. Manual retry on failed notification + duplicate send prevention
+        NotificationService retryNotifService = new NotificationService(
+                notificationRepository, preferenceRepository, userEmailResolver,
+                emailTemplateService, retrySender, "http://localhost:4200", 2
+        );
+        // Reset step so retry succeeds on first call
+        step.set(5);
+        Notification retried = retryNotifService.retryFailedEmail(timedOut.getId(), "student-retry");
         assertEquals(EmailStatus.SENT, retried.getEmailStatus());
-        assertEquals(4, retried.getEmailAttempts()); // 2 prior + 2 during recovery
+        assertEquals(2, retried.getEmailAttempts());
         assertNull(retried.getEmailError());
-        assertNotNull(retried.getEmailSentAt());
-        assertEquals(4, transport.callCount.get());
-        assertEquals(1, service.consulterNotifications("student-retry").size());
 
-        // Duplicate email prevention: calling deliverEmailForNotification or retryFailedEmail again does NOT send again
-        service.deliverEmailForNotification(failed.getId());
-        service.retryFailedEmail(failed.getId(), "student-retry");
-        assertEquals(4, transport.callCount.get());
+        // Authorization check: another user cannot retry
+        assertThrows(SecurityException.class, () -> retryNotifService.retryFailedEmail(timedOut.getId(), "other-uid"));
+
+        // Duplicate prevention: re-invoking deliver or retry does NOT send another email
+        int callsBeforeDup = transientTransport.callCount.get();
+        retryNotifService.deliverEmailForNotification(timedOut.getId());
+        retryNotifService.retryFailedEmail(timedOut.getId(), "student-retry");
+        assertEquals(callsBeforeDup, transientTransport.callCount.get());
     }
 
     @Test
@@ -446,9 +456,9 @@ class NotificationEmailServiceTest {
                 null, "student-pref", TypeNotification.NOUVEAU_COMMENTAIRE, true, false
         ));
 
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-        MailjetEmailSender sender = new MailjetEmailSender(
-                "mj_test_prefApi", "mj_test_prefSecret", "noreply@classlink.edu", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        MockAppsScriptTransport transport = new MockAppsScriptTransport();
+        GoogleAppsScriptEmailSender sender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL, "secret-pref", 15000, 1, transport
         );
         NotificationService service = new NotificationService(
                 notificationRepository, preferenceRepository, userEmailResolver,
@@ -466,23 +476,29 @@ class NotificationEmailServiceTest {
     }
 
     @Test
-    void deliversRealHttpRequestUsingJavaHttpClientAndSmokeTestEndpoint() throws Exception {
+    void deliversRealHttpRequestWithRedirectUsingJavaHttpClientAndSmokeTest() throws Exception {
         saveUser("student-http", "Nadia", "Khelifi", "nadia@classlink.test");
 
-        AtomicReference<String> capturedAuthHeader = new AtomicReference<>();
         AtomicReference<String> capturedContentType = new AtomicReference<>();
         AtomicReference<String> capturedBody = new AtomicReference<>();
-        AtomicInteger serverHits = new AtomicInteger(0);
+        AtomicInteger execPostHits = new AtomicInteger(0);
+        AtomicInteger echoGetHits = new AtomicInteger(0);
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v3.1/send", exchange -> {
-            serverHits.incrementAndGet();
-            capturedAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
+        // Simulate Google Apps Script /exec issuing HTTP 302 redirect to /echo
+        server.createContext("/exec", exchange -> {
+            execPostHits.incrementAndGet();
             capturedContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
             capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
 
-            byte[] resp = "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"nadia@classlink.test\",\"MessageID\":420001}]}]}"
-                    .getBytes(StandardCharsets.UTF_8);
+            int port = server.getAddress().getPort();
+            exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + port + "/echo");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/echo", exchange -> {
+            echoGetHits.incrementAndGet();
+            byte[] resp = "{\"success\":true,\"message\":\"Email sent\"}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, resp.length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -493,20 +509,21 @@ class NotificationEmailServiceTest {
 
         try {
             int port = server.getAddress().getPort();
-            String localApiUrl = "http://127.0.0.1:" + port + "/v3.1/send";
+            String localScriptUrl = "http://127.0.0.1:" + port + "/exec";
 
-            MailjetEmailSender realHttpSender = new MailjetEmailSender(
-                    "mj_integration_api",
-                    "mj_integration_secret",
-                    "ClassLink <zakariyalaswad@gmail.com>",
-                    localApiUrl
+            GoogleAppsScriptEmailSender realHttpSender = new GoogleAppsScriptEmailSender(
+                    localScriptUrl,
+                    "gas_integration_secret",
+                    15000,
+                    1,
+                    null
             );
             NotificationService service = new NotificationService(
                     notificationRepository, preferenceRepository, userEmailResolver,
-                    emailTemplateService, realHttpSender, "https://classlink-app.example.com", 1, "qa@classlink.test"
+                    emailTemplateService, realHttpSender, "https://classlink-ftd.onrender.com", 1, "qa@classlink.test"
             );
 
-            // 1. Standard notification email over real HTTP socket
+            // 1. Notification email over real HTTP socket following 302 redirect
             Notification sent = service.envoyerNotification(
                     "student-http", "class-42", "Informatique", TypeNotification.NOUVELLE_ANNONCE,
                     "Bienvenue en Informatique", "Le cours commence lundi à 9h.", "/classes/class-42"
@@ -514,145 +531,34 @@ class NotificationEmailServiceTest {
 
             assertEquals(EmailStatus.SENT, sent.getEmailStatus());
             assertEquals("nadia@classlink.test", sent.getDestinataireEmail());
-            assertEquals(1, serverHits.get());
-            assertEquals(basicAuth("mj_integration_api", "mj_integration_secret"), capturedAuthHeader.get());
+            assertEquals(1, execPostHits.get());
+            assertEquals(1, echoGetHits.get());
             assertEquals("application/json", capturedContentType.get());
 
-            JsonNode firstMsg = mapper.readTree(capturedBody.get()).get("Messages").get(0);
-            assertEquals("zakariyalaswad@gmail.com", firstMsg.get("From").get("Email").asText());
-            assertEquals("ClassLink", firstMsg.get("From").get("Name").asText());
-            assertEquals("nadia@classlink.test", firstMsg.get("To").get(0).get("Email").asText());
-            assertTrue(firstMsg.get("HTMLPart").asText().contains("Bienvenue en Informatique"));
+            JsonNode payload = mapper.readTree(capturedBody.get());
+            assertEquals("gas_integration_secret", payload.get("secret").asText());
+            assertEquals("nadia@classlink.test", payload.get("to").asText());
+            assertTrue(payload.get("html").asText().contains("Bienvenue en Informatique"));
 
-            // 2. Smoke-test email (MAIL_TEST_TO) over real HTTP socket
+            // 2. Smoke-test email (EMAIL_TEST_TO) over real HTTP socket
             Notification smoke = service.sendSmokeTestEmail("student-http", "");
             assertEquals(EmailStatus.SENT, smoke.getEmailStatus());
             assertEquals("qa@classlink.test", smoke.getDestinataireEmail());
-            assertEquals(2, serverHits.get());
-
-            JsonNode smokeMsg = mapper.readTree(capturedBody.get()).get("Messages").get(0);
-            assertEquals("qa@classlink.test", smokeMsg.get("To").get(0).get("Email").asText());
-            assertTrue(smokeMsg.get("Subject").asText().contains("Mailjet"));
+            assertEquals(2, execPostHits.get());
+            assertEquals(2, echoGetHits.get());
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void distinguishesHttpErrorTypesTimeoutsMessageLevelErrorsMissingConfigAndQuotedSender() {
-        String apiKey = "mj_key_secret_abc";
-        String secretKey = "mj_priv_secret_xyz";
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-
-        // Quoted MAIL_FROM from Render env var is normalized cleanly
-        MailjetEmailSender quotedSender = new MailjetEmailSender(
-                apiKey, secretKey, "\"ClassLink\" <zakariyalaswad@gmail.com>",
-                MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
-        );
-        assertTrue(quotedSender.isConfigured());
-        MailjetEmailSender.SenderIdentity identity = quotedSender.resolveSenderIdentity();
-        assertEquals("zakariyalaswad@gmail.com", identity.email());
-        assertEquals("ClassLink", identity.name());
-
-        // Missing MAILJET_API_KEY
-        MailjetEmailSender missingApiKey = new MailjetEmailSender(
-                "", secretKey, "zakariyalaswad@gmail.com", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
-        );
-        MailjetEmailSender.MailjetDeliveryException exMissingKey = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> missingApiKey.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.MISSING_CONFIGURATION, exMissingKey.getErrorType());
-
-        // Missing MAIL_FROM
-        MailjetEmailSender missingFrom = new MailjetEmailSender(
-                apiKey, secretKey, "", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
-        );
-        MailjetEmailSender.MailjetDeliveryException exMissingFrom = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> missingFrom.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.MISSING_CONFIGURATION, exMissingFrom.getErrorType());
-
-        // Invalid recipient
-        MailjetEmailSender.MailjetDeliveryException exBadRecipient = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("not-an-email", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.INVALID_RECIPIENT, exBadRecipient.getErrorType());
-
-        // HTTP 401 vs HTTP 403
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(401, "{\"ErrorMessage\":\"Unauthorized\"}");
-        MailjetEmailSender.MailjetDeliveryException ex401 = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_401_UNAUTHORIZED, ex401.getErrorType());
-        assertFalse(ex401.isRetryable());
-
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(403, "{\"ErrorMessage\":\"Forbidden\"}");
-        MailjetEmailSender.MailjetDeliveryException ex403 = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_403_FORBIDDEN, ex403.getErrorType());
-        assertFalse(ex403.isRetryable());
-
-        // HTTP 503 Server Error -> retryable HTTP_5XX_SERVER_ERROR
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(503, "Service Unavailable");
-        MailjetEmailSender.MailjetDeliveryException ex503 = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_5XX_SERVER_ERROR, ex503.getErrorType());
-        assertTrue(ex503.isRetryable());
-
-        // Network timeout -> retryable NETWORK_TIMEOUT
-        transport.delegate = (uri, h, b) -> { throw new HttpTimeoutException("Timed out"); };
-        MailjetEmailSender.MailjetDeliveryException exTimeout = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.NETWORK_TIMEOUT, exTimeout.getErrorType());
-        assertTrue(exTimeout.isRetryable());
-
-        // HTTP 200 with empty or malformed JSON -> MESSAGE_LEVEL_ERROR (not silently treated as success)
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(200, "");
-        MailjetEmailSender.MailjetDeliveryException exEmpty200 = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.MESSAGE_LEVEL_ERROR, exEmpty200.getErrorType());
-
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(200, "not-json");
-        MailjetEmailSender.MailjetDeliveryException exMalformed200 = assertThrows(
-                MailjetEmailSender.MailjetDeliveryException.class,
-                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
-        );
-        assertEquals(MailjetEmailSender.MailjetErrorType.MESSAGE_LEVEL_ERROR, exMalformed200.getErrorType());
-
-        // HTTP 200 with valid MessageID & MessageUUID
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(
-                200,
-                "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"user@classlink.test\",\"MessageID\":555123,\"MessageUUID\":\"uuid-555\"}]}]}"
-        );
-        MailjetEmailSender.MailjetSendResult ok = quotedSender.sendHtmlEmailDetailed(
-                "user@classlink.test", "Subj", "<p>Hi</p>", "Hi"
-        );
-        assertEquals(200, ok.httpStatus());
-        assertEquals("success", ok.messageStatus());
-        assertEquals("555123", ok.messageId());
-        assertEquals("uuid-555", ok.messageUuid());
-    }
-
-    @Test
     void invokesEmailSenderOnRegistrationForgotPasswordAndPublicationNotifications() throws Exception {
-        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
-        MailjetEmailSender sender = new MailjetEmailSender(
-                "mj_reg_key",
-                "mj_reg_secret",
-                "ClassLink <zakariyalaswad@gmail.com>",
-                MailjetEmailSender.DEFAULT_MAILJET_API_URL,
+        MockAppsScriptTransport transport = new MockAppsScriptTransport();
+        GoogleAppsScriptEmailSender sender = new GoogleAppsScriptEmailSender(
+                GoogleAppsScriptEmailSender.DEFAULT_GOOGLE_SCRIPT_URL,
+                "gas_workflow_secret",
+                15000,
+                2,
                 transport
         );
         AuthService authService = new AuthService(
@@ -663,45 +569,46 @@ class NotificationEmailServiceTest {
                 "https://classlink-ftd.onrender.com"
         );
 
-        // 1. Registration triggers Mailjet welcome email once (idempotent on duplicate call)
+        // 1. Registration triggers welcome email once (idempotent on duplicate call)
         Utilisateur registered = authService.inscrire("uid-new", "Laswad", "Zakariya", "zak.student@classlink.test");
         assertNotNull(registered);
         assertEquals(1, transport.callCount.get());
-        JsonNode welcomeMsg = mapper.readTree(transport.requests.get(0).jsonBody()).get("Messages").get(0);
-        assertEquals("zakariyalaswad@gmail.com", welcomeMsg.get("From").get("Email").asText());
-        assertEquals("zak.student@classlink.test", welcomeMsg.get("To").get(0).get("Email").asText());
-        assertTrue(welcomeMsg.get("Subject").asText().contains("Bienvenue"));
-        assertEquals(basicAuth("mj_reg_key", "mj_reg_secret"), transport.requests.get(0).headers().get("Authorization"));
+        JsonNode welcomePayload = mapper.readTree(transport.requests.get(0).jsonBody());
+        assertEquals("gas_workflow_secret", welcomePayload.get("secret").asText());
+        assertEquals("zak.student@classlink.test", welcomePayload.get("to").asText());
+        assertTrue(welcomePayload.get("subject").asText().contains("Bienvenue"));
 
         // Duplicate inscrire call does not resend welcome email
         authService.inscrire("uid-new", "Laswad", "Zakariya", "zak.student@classlink.test");
         assertEquals(1, transport.callCount.get());
 
-        // Registration still succeeds if Mailjet fails
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(401, "{\"ErrorMessage\":\"Bad key\"}");
+        // Registration still succeeds if Google Apps Script fails
+        transport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "{\"success\":false,\"message\":\"Unauthorized\"}"
+        );
         Utilisateur fallbackUser = authService.inscrire("uid-fail-mail", "Test", "User", "failmail@classlink.test");
         assertNotNull(fallbackUser);
         assertTrue(utilisateurRepository.findById("uid-fail-mail").isPresent());
         assertEquals(2, transport.callCount.get());
 
         // 2. Forgot password sends email for registered user, skips unknown email, and throttles repeats
-        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(
-                200,
-                "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"zak.student@classlink.test\",\"MessageID\":777888}]}]}"
+        transport.delegate = (m, u, h, b) -> new GoogleAppsScriptEmailSender.HttpExchangeResult(
+                200, "{\"success\":true,\"message\":\"Email sent\"}"
         );
         assertFalse(authService.requestPasswordReset("unknown@classlink.test"));
         assertEquals(2, transport.callCount.get());
 
         assertTrue(authService.requestPasswordReset("zak.student@classlink.test"));
         assertEquals(3, transport.callCount.get());
-        JsonNode resetMsg = mapper.readTree(transport.requests.get(2).jsonBody()).get("Messages").get(0);
-        assertTrue(resetMsg.get("Subject").asText().contains("mot de passe"));
+        JsonNode resetPayload = mapper.readTree(transport.requests.get(2).jsonBody());
+        assertEquals("zak.student@classlink.test", resetPayload.get("to").asText());
+        assertTrue(resetPayload.get("subject").asText().contains("mot de passe"));
 
-        // Immediate second request is throttled by cooldown
+        // Immediate second request is throttled by 60s cooldown
         assertFalse(authService.requestPasswordReset("zak.student@classlink.test"));
         assertEquals(3, transport.callCount.get());
 
-        // 3. Publication notification invokes Mailjet even when legacy Inscription.notificationsActives is null
+        // 3. Publication notification invokes Google Apps Script even when legacy Inscription.notificationsActives is null
         ClasseRepository classeRepo = new ClasseRepositoryImpl(store);
         PublicationRepository pubRepo = new PublicationRepositoryImpl(store);
         NotificationService notifService = new NotificationService(

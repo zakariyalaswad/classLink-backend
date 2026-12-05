@@ -124,14 +124,14 @@ class ClassLinkApiTest {
                 .andExpect(jsonPath("$.note").value(16.5));
         mvc.perform(get("/api/students/grades").with(as("student"))).andExpect(jsonPath("$", hasSize(1)));
 
-        // notifications read + test-email endpoint (unconfigured Mailjet key in test profile -> graceful FAILED response, 200 OK)
+        // notifications read + test-email endpoint (unconfigured secret in test profile -> graceful FAILED response, 200 OK)
         mvc.perform(post("/api/notifications/mark-all-read").with(as("student"))).andExpect(status().isOk());
         mvc.perform(get("/api/notifications?unreadOnly=true").with(as("student"))).andExpect(jsonPath("$", hasSize(0)));
         mvc.perform(post("/api/notifications/test-email").with(as("teacher")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.destinataireEmail").value("test-recipient@classlink.test"))
                 .andExpect(jsonPath("$.emailStatus").value("FAILED"))
-                .andExpect(jsonPath("$.emailError", containsString("MAILJET_API_KEY")));
+                .andExpect(jsonPath("$.emailError", containsString("GOOGLE_SCRIPT_SECRET")));
 
         // settings / archive / regenerate code
         json("teacher", "PUT", "/api/classes/" + classId + "/settings", "{\"publicationAnnonces\":\"ENSEIGNANTS\"}");
@@ -444,15 +444,16 @@ class ClassLinkApiTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errorType").value("INVALID_RECIPIENT"));
 
-        // With unconfigured Mailjet keys in test profile, returns structured 503 without exposing secrets
+        // With unconfigured Google Apps Script secret in test profile, returns structured 503 with requestId and zero secrets
         mvc.perform(post("/api/email/test").with(asAdmin)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.configured").value(false))
+                .andExpect(jsonPath("$.requestId").isNotEmpty())
                 .andExpect(jsonPath("$.errorType").value("MISSING_CONFIGURATION"))
-                .andExpect(jsonPath("$.error", containsString("MAILJET_API_KEY")));
+                .andExpect(jsonPath("$.message", containsString("GOOGLE_SCRIPT_SECRET")));
 
         // 2. POST /api/auth/forgot-password is public, validates email format, and returns generic response
         mvc.perform(post("/api/auth/forgot-password")

@@ -58,7 +58,7 @@ public class AuthController {
 
     /**
      * Public password-reset assistance endpoint: rate-limited per IP and per email,
-     * never leaks whether an account exists, and dispatches a Mailjet email for known users.
+     * never leaks whether an account exists, and dispatches a Google Apps Script + Gmail email for known users.
      */
     @PostMapping("/forgot-password")
     public ResponseEntity<?> forgotPassword(@RequestBody(required = false) ForgotPasswordRequest req,
