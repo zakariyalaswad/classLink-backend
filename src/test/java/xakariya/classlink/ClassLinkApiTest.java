@@ -202,7 +202,46 @@ class ClassLinkApiTest {
             mvc.perform(get("/api/users/profile").with(user))
                     .andExpect(status().isForbidden())
                     .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+            mvc.perform(post("/api/uploads/cloudinary-signature").with(user)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"folder\":\"classlink\"}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
         }
+    }
+
+    @Test
+    void cloudinarySignatureRequiresVerifiedUserAndNeverExposesSecret() throws Exception {
+        // Unauthenticated rejected with 401
+        mvc.perform(post("/api/uploads/cloudinary-signature")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folder\":\"classlink\"}"))
+                .andExpect(status().isUnauthorized());
+
+        // Unverified rejected with 403 EMAIL_NOT_VERIFIED
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(asUnverified("unv_upload"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folder\":\"classlink\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+
+        // Verified user receives short-lived signature payload without apiSecret
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("ver_upload"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folder\":\"classlink/devoirs\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.cloudName").value("test-cloud"))
+                .andExpect(jsonPath("$.apiKey").value("test-api-key"))
+                .andExpect(jsonPath("$.folder").value("classlink/devoirs"))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.signature").isNotEmpty())
+                .andExpect(jsonPath("$.apiSecret").doesNotExist());
+
+        // Invalid folder path rejected with 400
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("ver_upload"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folder\":\"../secret\"}"))
+                .andExpect(status().isBadRequest());
     }
 
     @Test

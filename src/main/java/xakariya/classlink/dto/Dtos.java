@@ -74,4 +74,8 @@ public class Dtos {
     public static class TestEmailRequest {
         public String to;
     }
+
+    public static class CloudinarySignatureRequest {
+        public String folder;
+    }
 }
