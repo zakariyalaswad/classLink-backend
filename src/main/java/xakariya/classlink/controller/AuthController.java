@@ -28,9 +28,11 @@ public class AuthController {
     private static final Logger log = LoggerFactory.getLogger(AuthController.class);
     private static final int FORGOT_PWD_MAX_PER_WINDOW = 5;
     private static final Duration FORGOT_PWD_WINDOW = Duration.ofMinutes(15);
+    private static final Duration WELCOME_RETRY_COOLDOWN = Duration.ofSeconds(60);
 
     private final AuthService authService;
     private final ConcurrentHashMap<String, Deque<Instant>> forgotPasswordRateLimits = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Instant> welcomeRetryCooldowns = new ConcurrentHashMap<>();
 
     public AuthController(AuthService authService) {
         this.authService = authService;
@@ -45,6 +47,33 @@ public class AuthController {
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
+    }
+
+    /**
+     * Allows a signed-in user to retry a welcome email that was not previously accepted.
+     * Firebase authentication is required; requests are rate-limited per UID.
+     */
+    @PostMapping("/resend-welcome")
+    public ResponseEntity<?> resendWelcomeEmail(@AuthenticationPrincipal Jwt jwt) {
+        if (jwt == null || jwt.getSubject() == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("success", false, "message", "Authentification requise."));
+        }
+        String uid = jwt.getSubject();
+        Instant now = Instant.now();
+        Instant lastAttempt = welcomeRetryCooldowns.get(uid);
+        if (lastAttempt != null && Duration.between(lastAttempt, now).compareTo(WELCOME_RETRY_COOLDOWN) < 0) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("success", false, "message", "Réessayez dans 60 secondes."));
+        }
+        welcomeRetryCooldowns.put(uid, now);
+        boolean accepted = authService.retryWelcomeEmail(uid, jwt.getClaimAsString("email"));
+        if (!accepted) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                    .body(Map.of("success", false, "message", "L'envoi du mail de bienvenue a échoué. Consultez les logs Render."));
+        }
+        return ResponseEntity.ok(Map.of("success", true,
+                "message", "Email de bienvenue déjà envoyé ou accepté par Google Apps Script."));
     }
 
     @GetMapping("/me")
