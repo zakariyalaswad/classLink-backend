@@ -14,6 +14,7 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
@@ -29,14 +30,20 @@ class ClassLinkApiTest {
     @Autowired MockMvc mvc;
 
     private static RequestPostProcessor as(String uid) {
-        return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test").claim("email_verified", true));
+        return jwt().jwt(j -> j
+                .subject(uid)
+                .claim("email", uid + "@mail.test")
+                .claim("firebase", Map.of("sign_in_provider", "google.com")));
     }
 
-    private static RequestPostProcessor asUnverified(String uid) {
-        return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test").claim("email_verified", false));
+    private static RequestPostProcessor asPasswordProvider(String uid) {
+        return jwt().jwt(j -> j
+                .subject(uid)
+                .claim("email", uid + "@mail.test")
+                .claim("firebase", Map.of("sign_in_provider", "password")));
     }
 
-    private static RequestPostProcessor asNoVerifiedClaim(String uid) {
+    private static RequestPostProcessor asMissingProvider(String uid) {
         return jwt().jwt(j -> j.subject(uid).claim("email", uid + "@mail.test"));
     }
 
@@ -124,14 +131,9 @@ class ClassLinkApiTest {
                 .andExpect(jsonPath("$.note").value(16.5));
         mvc.perform(get("/api/students/grades").with(as("student"))).andExpect(jsonPath("$", hasSize(1)));
 
-        // notifications read + test-email endpoint (unconfigured secret in test profile -> graceful FAILED response, 200 OK)
+        // notifications read
         mvc.perform(post("/api/notifications/mark-all-read").with(as("student"))).andExpect(status().isOk());
         mvc.perform(get("/api/notifications?unreadOnly=true").with(as("student"))).andExpect(jsonPath("$", hasSize(0)));
-        mvc.perform(post("/api/notifications/test-email").with(as("teacher")))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.destinataireEmail").value("test-recipient@classlink.test"))
-                .andExpect(jsonPath("$.emailStatus").value("FAILED"))
-                .andExpect(jsonPath("$.emailError", containsString("GOOGLE_SCRIPT_SECRET")));
 
         // settings / archive / regenerate code
         json("teacher", "PUT", "/api/classes/" + classId + "/settings", "{\"publicationAnnonces\":\"ENSEIGNANTS\"}");
@@ -154,7 +156,7 @@ class ClassLinkApiTest {
                         contains(startsWith("data:image/png;base64,"))));
         mvc.perform(get("/api/users/preferences").with(as("student"))).andExpect(jsonPath("$", hasSize(greaterThan(0))));
         mvc.perform(put("/api/users/preferences").with(as("student")).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"type\":\"NOUVEAU_DEVOIR\",\"dansApplication\":false,\"parEmail\":true}"))
+                .content("{\"type\":\"NOUVEAU_DEVOIR\",\"dansApplication\":false}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.dansApplication").value(false));
 
         // student leaves class -> removed from teacher's members list, class still exists for teacher
@@ -170,63 +172,58 @@ class ClassLinkApiTest {
     }
 
     @Test
-    void unverifiedEmailBlockedFromClassLinkApi() throws Exception {
-        // Profile bootstrap is allowed right after Firebase signup before email verification
-        mvc.perform(post("/api/auth/register").with(asUnverified("unv1"))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"nom\":\"Unv\",\"prenom\":\"One\"}"))
-                .andExpect(status().isOk());
-        mvc.perform(get("/api/auth/me").with(asUnverified("unv1"))).andExpect(status().isOk());
-
-        mvc.perform(post("/api/auth/register").with(asNoVerifiedClaim("unv2"))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"nom\":\"Unv\",\"prenom\":\"Two\"}"))
-                .andExpect(status().isOk());
-        mvc.perform(get("/api/auth/me").with(asNoVerifiedClaim("unv2"))).andExpect(status().isOk());
-
-        for (RequestPostProcessor user : new RequestPostProcessor[]{asUnverified("unv1"), asNoVerifiedClaim("unv2")}) {
+    void nonGoogleSignInBlockedFromClassLinkApi() throws Exception {
+        for (RequestPostProcessor user : new RequestPostProcessor[]{asPasswordProvider("pwd1"), asMissingProvider("noprov2")}) {
+            mvc.perform(post("/api/auth/register").with(user)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"nom\":\"Pwd\",\"prenom\":\"User\"}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
+            mvc.perform(get("/api/auth/me").with(user))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(get("/api/classes").with(user))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(post("/api/classes").with(user).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"nom\":\"Blocked\",\"matiere\":\"Info\"}"))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(post("/api/classes/join").with(user).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"codeAcces\":\"ABC123\"}"))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(get("/api/notifications").with(user))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(get("/api/users/profile").with(user))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
             mvc.perform(post("/api/uploads/cloudinary-signature").with(user)
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"folder\":\"classlink\"}"))
                     .andExpect(status().isForbidden())
-                    .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                    .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
         }
     }
 
     @Test
-    void cloudinarySignatureRequiresVerifiedUserAndNeverExposesSecret() throws Exception {
+    void cloudinarySignatureRequiresGoogleUserAndNeverExposesSecret() throws Exception {
         // Unauthenticated rejected with 401
         mvc.perform(post("/api/uploads/cloudinary-signature")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"folder\":\"classlink\"}"))
                 .andExpect(status().isUnauthorized());
 
-        // Unverified rejected with 403 EMAIL_NOT_VERIFIED
-        mvc.perform(post("/api/uploads/cloudinary-signature").with(asUnverified("unv_upload"))
+        // Non-Google sign-in rejected with 403 GOOGLE_AUTH_REQUIRED
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(asPasswordProvider("pwd_upload"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"folder\":\"classlink\"}"))
                 .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("EMAIL_NOT_VERIFIED"));
+                .andExpect(jsonPath("$.code").value("GOOGLE_AUTH_REQUIRED"));
 
-        // Verified user receives short-lived signature payload without apiSecret
-        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("ver_upload"))
+        // Google-authenticated user receives short-lived signature payload without apiSecret
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("google_upload"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"folder\":\"classlink/devoirs\"}"))
                 .andExpect(status().isOk())
@@ -238,7 +235,7 @@ class ClassLinkApiTest {
                 .andExpect(jsonPath("$.apiSecret").doesNotExist());
 
         // Invalid folder path rejected with 400
-        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("ver_upload"))
+        mvc.perform(post("/api/uploads/cloudinary-signature").with(as("google_upload"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"folder\":\"../secret\"}"))
                 .andExpect(status().isBadRequest());
@@ -440,10 +437,6 @@ class ClassLinkApiTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error", containsString("déjà été noté")));
 
-        // Prevent open mail relay on test-email
-        mvc.perform(post("/api/notifications/test-email?to=other@evil.test").with(as("t_sec")))
-                .andExpect(status().isForbidden());
-
         // Per-class notifications toggle persists & suppresses notifications for that class
         mvc.perform(put("/api/classes/" + classId + "/notifications?actives=false").with(as("s_sec")))
                 .andExpect(status().isOk())
@@ -458,52 +451,26 @@ class ClassLinkApiTest {
     }
 
     @Test
-    void securedEmailTestEndpointAndForgotPasswordEndpoint() throws Exception {
-        // 1. POST /api/email/test requires authentication and ADMIN privileges
-        mvc.perform(post("/api/email/test")
+    void obsoleteEmailEndpointsRemoved() throws Exception {
+        mvc.perform(post("/api/auth/forgot-password")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
+                        .content("{\"email\":\"user@mail.test\"}"))
                 .andExpect(status().isUnauthorized());
 
-        mvc.perform(post("/api/email/test").with(as("regular_user"))
+        mvc.perform(post("/api/auth/forgot-password").with(as("u1"))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.errorType").value("FORBIDDEN"));
+                        .content("{\"email\":\"user@mail.test\"}"))
+                .andExpect(status().isNotFound());
 
-        RequestPostProcessor asAdmin = jwt().jwt(j -> j
-                .subject("admin-1")
-                .claim("email", "admin@mail.test")
-                .claim("email_verified", true)
-                .claim("admin", true));
-
-        mvc.perform(post("/api/email/test").with(asAdmin)
+        mvc.perform(post("/api/email/test").with(as("u1"))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"to\":\"invalid-email\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.errorType").value("INVALID_RECIPIENT"));
+                        .content("{\"to\":\"user@mail.test\"}"))
+                .andExpect(status().isNotFound());
 
-        // With unconfigured Google Apps Script secret in test profile, returns structured 503 with requestId and zero secrets
-        mvc.perform(post("/api/email/test").with(asAdmin)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
-                .andExpect(status().isServiceUnavailable())
-                .andExpect(jsonPath("$.success").value(false))
-                .andExpect(jsonPath("$.configured").value(false))
-                .andExpect(jsonPath("$.requestId").isNotEmpty())
-                .andExpect(jsonPath("$.errorType").value("MISSING_CONFIGURATION"))
-                .andExpect(jsonPath("$.message", containsString("GOOGLE_SCRIPT_SECRET")));
+        mvc.perform(post("/api/notifications/test-email").with(as("u1")))
+                .andExpect(status().isNotFound());
 
-        // 2. POST /api/auth/forgot-password is public, validates email format, and returns generic response
-        mvc.perform(post("/api/auth/forgot-password")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"email\":\"not-an-email\"}"))
-                .andExpect(status().isBadRequest());
-
-        mvc.perform(post("/api/auth/forgot-password")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"email\":\"zakariyalaswad@gmail.com\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.message", containsString("réinitialisation")));
+        mvc.perform(post("/api/notifications/notif-1/retry-email").with(as("u1")))
+                .andExpect(status().isNotFound());
     }
 }

@@ -55,8 +55,7 @@ public class UtilisateurController {
         try {
             PreferenceNotification updated = utilisateurService.modifierPreference(
                     userId, req.type,
-                    Boolean.TRUE.equals(req.dansApplication),
-                    Boolean.TRUE.equals(req.parEmail)
+                    Boolean.TRUE.equals(req.dansApplication)
             );
             return ResponseEntity.ok(updated);
         } catch (Exception e) {

@@ -64,15 +64,6 @@ public class Dtos {
     public static class UpdatePreferenceRequest {
         public TypeNotification type;
         public Boolean dansApplication;
-        public Boolean parEmail;
-    }
-
-    public static class ForgotPasswordRequest {
-        public String email;
-    }
-
-    public static class TestEmailRequest {
-        public String to;
     }
 
     public static class CloudinarySignatureRequest {

@@ -65,12 +65,11 @@ public class UtilisateurService {
     }
 
     public PreferenceNotification modifierPreference(String utilisateurId, TypeNotification type,
-                                                     boolean dansApp, boolean parEmail) {
+                                                     boolean dansApp) {
         PreferenceNotification p = preferenceRepository.findByUtilisateurIdAndType(utilisateurId, type)
-                .orElse(new PreferenceNotification(null, utilisateurId, type, dansApp, parEmail));
+                .orElse(new PreferenceNotification(null, utilisateurId, type, dansApp));
 
         p.setDansApplication(dansApp);
-        p.setParEmail(parEmail);
         return preferenceRepository.save(p);
     }
 }

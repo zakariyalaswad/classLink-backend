@@ -5,30 +5,30 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
-import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.config.Customizer;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
-import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.*;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.List;
+import java.util.Map;
 
 @Configuration
 @EnableWebSecurity
@@ -36,10 +36,6 @@ public class SecurityConfig {
 
     @Value("${app.cors.allowed-origins}")
     private List<String> allowedOrigins;
-
-    /** When true, every protected API call requires a Firebase token with email_verified=true. */
-    @Value("${app.auth.require-email-verified:true}")
-    private boolean requireEmailVerified;
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -49,17 +45,18 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/error").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
-                        // Only password-reset requests are public; every other API route requires a verified Firebase token.
-                        .requestMatchers("/api/**").access(emailVerifiedAuthorization())
+                        .requestMatchers("/api/**").access(googleAuthenticatedAuthorization())
                         .anyRequest().denyAll())
                 .exceptionHandling(ex -> ex.accessDeniedHandler((request, response, denied) -> {
                     response.setStatus(HttpServletResponse.SC_FORBIDDEN);
                     response.setContentType("application/json;charset=UTF-8");
                     var current = SecurityContextHolder.getContext().getAuthentication();
-                    if (requireEmailVerified && !isEmailVerified(current)) {
+                    boolean authenticated = current != null
+                            && current.isAuthenticated()
+                            && !(current instanceof AnonymousAuthenticationToken);
+                    if (authenticated && !isGoogleSignIn(current)) {
                         response.getWriter().write(
-                                "{\"error\":\"Veuillez vérifier votre adresse email avant d'accéder à ClassLink.\",\"code\":\"EMAIL_NOT_VERIFIED\"}");
+                                "{\"error\":\"Seule la connexion avec Google est autorisée.\",\"code\":\"GOOGLE_AUTH_REQUIRED\"}");
                     } else {
                         response.getWriter().write("{\"error\":\"Accès refusé\"}");
                     }
@@ -70,22 +67,25 @@ public class SecurityConfig {
         return http.build();
     }
 
-    private AuthorizationManager<RequestAuthorizationContext> emailVerifiedAuthorization() {
+    private AuthorizationManager<RequestAuthorizationContext> googleAuthenticatedAuthorization() {
         return (authentication, context) -> {
             Authentication a = authentication.get();
             boolean authenticated = a != null && a.isAuthenticated() && !(a instanceof AnonymousAuthenticationToken);
             if (!authenticated) {
                 return new AuthorizationDecision(false);
             }
-            return new AuthorizationDecision(!requireEmailVerified || isEmailVerified(a));
+            return new AuthorizationDecision(isGoogleSignIn(a));
         };
     }
 
-    /** Firebase ID tokens carry the boolean claim "email_verified". */
-    static boolean isEmailVerified(Authentication a) {
+    /** Firebase ID tokens issued via Google Sign-In contain firebase.sign_in_provider = "google.com". */
+    static boolean isGoogleSignIn(Authentication a) {
         if (a instanceof JwtAuthenticationToken token) {
-            Object claim = token.getToken().getClaims().get("email_verified");
-            return Boolean.TRUE.equals(claim) || "true".equalsIgnoreCase(String.valueOf(claim));
+            Object firebaseClaim = token.getToken().getClaims().get("firebase");
+            if (firebaseClaim instanceof Map<?, ?> firebaseMap) {
+                Object provider = firebaseMap.get("sign_in_provider");
+                return "google.com".equals(provider);
+            }
         }
         return false;
     }

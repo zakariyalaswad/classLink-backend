@@ -9,20 +9,17 @@ public class PreferenceNotification implements Serializable {
     private String utilisateurId;
     private TypeNotification type;
     private Boolean dansApplication;
-    private Boolean parEmail;
 
     public PreferenceNotification() {
         this.dansApplication = true;
-        this.parEmail = true;
     }
 
     public PreferenceNotification(String id, String utilisateurId, TypeNotification type,
-                                  Boolean dansApplication, Boolean parEmail) {
+                                  Boolean dansApplication) {
         this.id = id;
         this.utilisateurId = utilisateurId;
         this.type = type;
         this.dansApplication = dansApplication != null ? dansApplication : true;
-        this.parEmail = parEmail != null ? parEmail : true;
     }
 
     public String getId() {
@@ -55,13 +52,5 @@ public class PreferenceNotification implements Serializable {
 
     public void setDansApplication(Boolean dansApplication) {
         this.dansApplication = dansApplication;
-    }
-
-    public Boolean getParEmail() {
-        return parEmail;
-    }
-
-    public void setParEmail(Boolean parEmail) {
-        this.parEmail = parEmail;
     }
 }
