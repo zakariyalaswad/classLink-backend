@@ -37,7 +37,7 @@ public class SecurityConfig {
     @Value("${app.cors.allowed-origins}")
     private List<String> allowedOrigins;
 
-    /** When true, every API call (except profile bootstrap) requires a Firebase token with email_verified=true. */
+    /** When true, every protected API call requires a Firebase token with email_verified=true. */
     @Value("${app.auth.require-email-verified:true}")
     private boolean requireEmailVerified;
 
