@@ -51,9 +51,7 @@ public class SecurityConfig {
                         .requestMatchers("/error").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
                         // Profile bootstrap is allowed before the email is verified (sign-up flow).
-                        .requestMatchers(HttpMethod.POST, "/api/auth/register").authenticated()
-                        .requestMatchers(HttpMethod.POST, "/api/auth/resend-welcome").authenticated()
-                        .requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
                         .requestMatchers("/api/**").access(emailVerifiedAuthorization())
                         .anyRequest().denyAll())
                 .exceptionHandling(ex -> ex.accessDeniedHandler((request, response, denied) -> {
