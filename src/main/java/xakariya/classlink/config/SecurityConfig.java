@@ -50,8 +50,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/error").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
-                        // Profile bootstrap is allowed before the email is verified (sign-up flow).
-                        .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
+                        // Only password-reset requests are public; every other API route requires a verified Firebase token.
                         .requestMatchers("/api/**").access(emailVerifiedAuthorization())
                         .anyRequest().denyAll())
                 .exceptionHandling(ex -> ex.accessDeniedHandler((request, response, denied) -> {
