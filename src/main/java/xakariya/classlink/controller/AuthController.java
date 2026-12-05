@@ -82,6 +82,10 @@ public class AuthController {
 
     @GetMapping("/me")
     public ResponseEntity<?> me(@AuthenticationPrincipal Jwt jwt) {
+        if (jwt == null || !Boolean.TRUE.equals(jwt.getClaim("email_verified"))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("error", "Veuillez vérifier votre adresse email avant d'accéder au profil ClassLink."));
+        }
         String userId = jwt.getSubject();
         String tokenEmail = jwt.getClaimAsString("email");
         return authService.getUtilisateurCourant(userId, tokenEmail)
