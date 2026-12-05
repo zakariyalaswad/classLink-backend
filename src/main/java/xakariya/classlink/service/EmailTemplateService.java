@@ -98,7 +98,7 @@ public class EmailTemplateService {
                 "<p style=\"margin:0 0 14px 0;font-size:14px;color:#475569;\">Bonjour <strong>" + safeRecipient + "</strong>,</p>"
                         + "<h1 style=\"margin:0 0 14px 0;font-size:19px;line-height:1.35;font-weight:800;color:#182033;\">Votre compte ClassLink est prêt</h1>"
                         + "<div style=\"background-color:#f8faff;border-left:4px solid #2454d6;border-radius:10px;padding:16px 18px;margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#334155;\">"
-                        + "Votre profil ClassLink a bien été créé. Une fois votre adresse email vérifiée, vous pourrez rejoindre vos classes, consulter les cours, remettre vos devoirs et recevoir les notifications importantes."
+                        + "Votre adresse email a été vérifiée et votre profil ClassLink est prêt. Vous pouvez maintenant rejoindre vos classes, consulter les cours, remettre vos devoirs et recevoir les notifications importantes."
                         + "</div>"
                         + renderActionButton(safeActionUrl, "Accéder à ClassLink"),
                 "Cet email a été envoyé automatiquement par ClassLink lors de la création de votre profil."
@@ -110,7 +110,7 @@ public class EmailTemplateService {
         String actionUrl = normalizeBaseUrl(frontendBaseUrl) + "/login";
         return "Bonjour " + name + ",\n\n"
                 + "Bienvenue sur ClassLink !\n"
-                + "Votre profil ClassLink a bien été créé.\n\n"
+                + "Votre adresse email a été vérifiée et votre profil ClassLink est prêt.\n\n"
                 + "Accéder à ClassLink : " + actionUrl + "\n\n"
                 + "— L'équipe ClassLink";
     }
