@@ -130,6 +130,30 @@ public class AuthService {
     }
 
     /**
+     * Retries a welcome email for the authenticated user's profile.
+     * A previously accepted welcome email is not sent again.
+     */
+    public boolean retryWelcomeEmail(String uid, String tokenEmail) {
+        Optional<Utilisateur> profile = utilisateurRepository.findById(uid);
+        if (profile.isEmpty()) {
+            log.warn("[AUTH EMAIL RETRY] No ClassLink profile found for uid={}", uid);
+            return false;
+        }
+        Utilisateur user = profile.get();
+        if ((user.getEmail() == null || user.getEmail().isBlank())
+                && tokenEmail != null && !tokenEmail.isBlank()) {
+            user.setEmail(tokenEmail.trim().toLowerCase());
+            user = utilisateurRepository.save(user);
+        }
+        if (user.isWelcomeEmailSent()) {
+            log.info("[AUTH EMAIL RETRY] Welcome email already confirmed for uid={}", uid);
+            return true;
+        }
+        Utilisateur updated = sendWelcomeEmailIfPossible(user);
+        return updated.isWelcomeEmailSent();
+    }
+
+    /**
      * Sends a password-reset assistance email through Google Apps Script + Gmail when the email belongs
      * to a registered ClassLink profile (never acts as an open relay and never leaks account existence).
      *
