@@ -62,6 +62,10 @@ public class AuthService {
         Optional<Utilisateur> existing = utilisateurRepository.findById(uid);
         if (existing.isPresent()) {
             Utilisateur found = existing.get();
+            if (!found.isEmailVerified()) {
+                found.setEmailVerified(true);
+                found = utilisateurRepository.save(found);
+            }
             if ((found.getEmail() == null || found.getEmail().isBlank()) && !normalizedEmail.isEmpty()) {
                 found.setEmail(normalizedEmail);
                 found = utilisateurRepository.save(found);
@@ -78,6 +82,7 @@ public class AuthService {
         u.setNom(nom.trim());
         u.setPrenom(prenom.trim());
         u.setEmail(normalizedEmail);
+        u.setEmailVerified(true);
         u.setDateCreation(LocalDateTime.now());
         Utilisateur saved = utilisateurRepository.save(u);
         initPreferencesInDatabaseIfEmpty(uid);
@@ -233,8 +238,16 @@ public class AuthService {
         Optional<Utilisateur> opt = utilisateurRepository.findById(id);
         if (opt.isPresent() && tokenEmail != null && !tokenEmail.isBlank()) {
             Utilisateur u = opt.get();
+            boolean changed = false;
             if (u.getEmail() == null || u.getEmail().isBlank()) {
                 u.setEmail(tokenEmail.trim().toLowerCase());
+                changed = true;
+            }
+            if (!u.isEmailVerified()) {
+                u.setEmailVerified(true);
+                changed = true;
+            }
+            if (changed) {
                 return Optional.of(utilisateurRepository.save(u));
             }
         }
