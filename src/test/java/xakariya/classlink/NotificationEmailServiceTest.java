@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import xakariya.classlink.domain.enums.EmailStatus;
 import xakariya.classlink.domain.enums.RoleClasse;
 import xakariya.classlink.domain.enums.TypeNotification;
+import xakariya.classlink.domain.model.Classe;
 import xakariya.classlink.domain.model.Inscription;
 import xakariya.classlink.domain.model.Notification;
 import xakariya.classlink.domain.model.PreferenceNotification;
@@ -535,5 +536,206 @@ class NotificationEmailServiceTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void distinguishesHttpErrorTypesTimeoutsMessageLevelErrorsMissingConfigAndQuotedSender() {
+        String apiKey = "mj_key_secret_abc";
+        String secretKey = "mj_priv_secret_xyz";
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
+
+        // Quoted MAIL_FROM from Render env var is normalized cleanly
+        MailjetEmailSender quotedSender = new MailjetEmailSender(
+                apiKey, secretKey, "\"ClassLink\" <zakariyalaswad@gmail.com>",
+                MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        );
+        assertTrue(quotedSender.isConfigured());
+        MailjetEmailSender.SenderIdentity identity = quotedSender.resolveSenderIdentity();
+        assertEquals("zakariyalaswad@gmail.com", identity.email());
+        assertEquals("ClassLink", identity.name());
+
+        // Missing MAILJET_API_KEY
+        MailjetEmailSender missingApiKey = new MailjetEmailSender(
+                "", secretKey, "zakariyalaswad@gmail.com", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        );
+        MailjetEmailSender.MailjetDeliveryException exMissingKey = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> missingApiKey.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.MISSING_CONFIGURATION, exMissingKey.getErrorType());
+
+        // Missing MAIL_FROM
+        MailjetEmailSender missingFrom = new MailjetEmailSender(
+                apiKey, secretKey, "", MailjetEmailSender.DEFAULT_MAILJET_API_URL, transport
+        );
+        MailjetEmailSender.MailjetDeliveryException exMissingFrom = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> missingFrom.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.MISSING_CONFIGURATION, exMissingFrom.getErrorType());
+
+        // Invalid recipient
+        MailjetEmailSender.MailjetDeliveryException exBadRecipient = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("not-an-email", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.INVALID_RECIPIENT, exBadRecipient.getErrorType());
+
+        // HTTP 401 vs HTTP 403
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(401, "{\"ErrorMessage\":\"Unauthorized\"}");
+        MailjetEmailSender.MailjetDeliveryException ex401 = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_401_UNAUTHORIZED, ex401.getErrorType());
+        assertFalse(ex401.isRetryable());
+
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(403, "{\"ErrorMessage\":\"Forbidden\"}");
+        MailjetEmailSender.MailjetDeliveryException ex403 = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_403_FORBIDDEN, ex403.getErrorType());
+        assertFalse(ex403.isRetryable());
+
+        // HTTP 503 Server Error -> retryable HTTP_5XX_SERVER_ERROR
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(503, "Service Unavailable");
+        MailjetEmailSender.MailjetDeliveryException ex503 = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.HTTP_5XX_SERVER_ERROR, ex503.getErrorType());
+        assertTrue(ex503.isRetryable());
+
+        // Network timeout -> retryable NETWORK_TIMEOUT
+        transport.delegate = (uri, h, b) -> { throw new HttpTimeoutException("Timed out"); };
+        MailjetEmailSender.MailjetDeliveryException exTimeout = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.NETWORK_TIMEOUT, exTimeout.getErrorType());
+        assertTrue(exTimeout.isRetryable());
+
+        // HTTP 200 with empty or malformed JSON -> MESSAGE_LEVEL_ERROR (not silently treated as success)
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(200, "");
+        MailjetEmailSender.MailjetDeliveryException exEmpty200 = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.MESSAGE_LEVEL_ERROR, exEmpty200.getErrorType());
+
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(200, "not-json");
+        MailjetEmailSender.MailjetDeliveryException exMalformed200 = assertThrows(
+                MailjetEmailSender.MailjetDeliveryException.class,
+                () -> quotedSender.sendHtmlEmailDetailed("user@classlink.test", "Subj", "<p>Hi</p>", "Hi")
+        );
+        assertEquals(MailjetEmailSender.MailjetErrorType.MESSAGE_LEVEL_ERROR, exMalformed200.getErrorType());
+
+        // HTTP 200 with valid MessageID & MessageUUID
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(
+                200,
+                "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"user@classlink.test\",\"MessageID\":555123,\"MessageUUID\":\"uuid-555\"}]}]}"
+        );
+        MailjetEmailSender.MailjetSendResult ok = quotedSender.sendHtmlEmailDetailed(
+                "user@classlink.test", "Subj", "<p>Hi</p>", "Hi"
+        );
+        assertEquals(200, ok.httpStatus());
+        assertEquals("success", ok.messageStatus());
+        assertEquals("555123", ok.messageId());
+        assertEquals("uuid-555", ok.messageUuid());
+    }
+
+    @Test
+    void invokesEmailSenderOnRegistrationForgotPasswordAndPublicationNotifications() throws Exception {
+        MockMailjetHttpTransport transport = new MockMailjetHttpTransport();
+        MailjetEmailSender sender = new MailjetEmailSender(
+                "mj_reg_key",
+                "mj_reg_secret",
+                "ClassLink <zakariyalaswad@gmail.com>",
+                MailjetEmailSender.DEFAULT_MAILJET_API_URL,
+                transport
+        );
+        AuthService authService = new AuthService(
+                utilisateurRepository,
+                preferenceRepository,
+                sender,
+                emailTemplateService,
+                "https://classlink-ftd.onrender.com"
+        );
+
+        // 1. Registration triggers Mailjet welcome email once (idempotent on duplicate call)
+        Utilisateur registered = authService.inscrire("uid-new", "Laswad", "Zakariya", "zak.student@classlink.test");
+        assertNotNull(registered);
+        assertEquals(1, transport.callCount.get());
+        JsonNode welcomeMsg = mapper.readTree(transport.requests.get(0).jsonBody()).get("Messages").get(0);
+        assertEquals("zakariyalaswad@gmail.com", welcomeMsg.get("From").get("Email").asText());
+        assertEquals("zak.student@classlink.test", welcomeMsg.get("To").get(0).get("Email").asText());
+        assertTrue(welcomeMsg.get("Subject").asText().contains("Bienvenue"));
+        assertEquals(basicAuth("mj_reg_key", "mj_reg_secret"), transport.requests.get(0).headers().get("Authorization"));
+
+        // Duplicate inscrire call does not resend welcome email
+        authService.inscrire("uid-new", "Laswad", "Zakariya", "zak.student@classlink.test");
+        assertEquals(1, transport.callCount.get());
+
+        // Registration still succeeds if Mailjet fails
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(401, "{\"ErrorMessage\":\"Bad key\"}");
+        Utilisateur fallbackUser = authService.inscrire("uid-fail-mail", "Test", "User", "failmail@classlink.test");
+        assertNotNull(fallbackUser);
+        assertTrue(utilisateurRepository.findById("uid-fail-mail").isPresent());
+        assertEquals(2, transport.callCount.get());
+
+        // 2. Forgot password sends email for registered user, skips unknown email, and throttles repeats
+        transport.delegate = (uri, h, b) -> new MailjetEmailSender.HttpExchangeResult(
+                200,
+                "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"Email\":\"zak.student@classlink.test\",\"MessageID\":777888}]}]}"
+        );
+        assertFalse(authService.requestPasswordReset("unknown@classlink.test"));
+        assertEquals(2, transport.callCount.get());
+
+        assertTrue(authService.requestPasswordReset("zak.student@classlink.test"));
+        assertEquals(3, transport.callCount.get());
+        JsonNode resetMsg = mapper.readTree(transport.requests.get(2).jsonBody()).get("Messages").get(0);
+        assertTrue(resetMsg.get("Subject").asText().contains("mot de passe"));
+
+        // Immediate second request is throttled by cooldown
+        assertFalse(authService.requestPasswordReset("zak.student@classlink.test"));
+        assertEquals(3, transport.callCount.get());
+
+        // 3. Publication notification invokes Mailjet even when legacy Inscription.notificationsActives is null
+        ClasseRepository classeRepo = new ClasseRepositoryImpl(store);
+        PublicationRepository pubRepo = new PublicationRepositoryImpl(store);
+        NotificationService notifService = new NotificationService(
+                notificationRepository, preferenceRepository, userEmailResolver,
+                emailTemplateService, sender, "https://classlink-ftd.onrender.com", 2
+        );
+        PublicationService pubService = new PublicationService(
+                pubRepo, classeRepo, inscriptionRepository, utilisateurRepository, notifService
+        );
+
+        saveUser("prof-1", "Prof", "One", "prof1@classlink.test");
+        Classe cls = new Classe();
+        cls.setId("cls-pub");
+        cls.setNom("Cloud");
+        cls.setMatiere("Info");
+        classeRepo.save(cls);
+
+        Inscription teacherIns = new Inscription();
+        teacherIns.setClasseId("cls-pub");
+        teacherIns.setUtilisateurId("prof-1");
+        teacherIns.setRole(RoleClasse.ENSEIGNANT);
+        inscriptionRepository.save(teacherIns);
+
+        Inscription legacyStudentIns = new Inscription();
+        legacyStudentIns.setClasseId("cls-pub");
+        legacyStudentIns.setUtilisateurId("uid-new");
+        legacyStudentIns.setRole(RoleClasse.ETUDIANT);
+        legacyStudentIns.setNotificationsActives(null); // legacy RTDB entry without explicit flag
+        inscriptionRepository.save(legacyStudentIns);
+
+        pubService.publierAnnonce("cls-pub", "prof-1", "Cours déplacé", "Salle B2", List.of());
+        assertEquals(4, transport.callCount.get());
+        List<Notification> studentNotifs = notificationRepository.findByUtilisateurId("uid-new");
+        assertEquals(1, studentNotifs.size());
+        assertEquals(EmailStatus.SENT, studentNotifs.get(0).getEmailStatus());
     }
 }

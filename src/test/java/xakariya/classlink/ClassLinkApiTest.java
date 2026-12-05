@@ -417,4 +417,53 @@ class ClassLinkApiTest {
                 json("s_sec", "GET", "/api/notifications", null), "$").size();
         org.junit.jupiter.api.Assertions.assertEquals(beforeCount, afterCount);
     }
+
+    @Test
+    void securedEmailTestEndpointAndForgotPasswordEndpoint() throws Exception {
+        // 1. POST /api/email/test requires authentication and ADMIN privileges
+        mvc.perform(post("/api/email/test")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
+                .andExpect(status().isUnauthorized());
+
+        mvc.perform(post("/api/email/test").with(as("regular_user"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.errorType").value("FORBIDDEN"));
+
+        RequestPostProcessor asAdmin = jwt().jwt(j -> j
+                .subject("admin-1")
+                .claim("email", "admin@mail.test")
+                .claim("email_verified", true)
+                .claim("admin", true));
+
+        mvc.perform(post("/api/email/test").with(asAdmin)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"to\":\"invalid-email\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorType").value("INVALID_RECIPIENT"));
+
+        // With unconfigured Mailjet keys in test profile, returns structured 503 without exposing secrets
+        mvc.perform(post("/api/email/test").with(asAdmin)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"to\":\"zakariyalaswad@gmail.com\"}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.configured").value(false))
+                .andExpect(jsonPath("$.errorType").value("MISSING_CONFIGURATION"))
+                .andExpect(jsonPath("$.error", containsString("MAILJET_API_KEY")));
+
+        // 2. POST /api/auth/forgot-password is public, validates email format, and returns generic response
+        mvc.perform(post("/api/auth/forgot-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"not-an-email\"}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/auth/forgot-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"zakariyalaswad@gmail.com\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message", containsString("réinitialisation")));
+    }
 }

@@ -1,5 +1,7 @@
 package xakariya.classlink.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import xakariya.classlink.domain.enums.PermissionPublication;
@@ -19,6 +21,8 @@ import java.util.List;
 
 @Service
 public class PublicationService {
+
+    private static final Logger log = LoggerFactory.getLogger(PublicationService.class);
 
     @Value("${app.timezone:Europe/Paris}")
     private String appTimeZone = "Europe/Paris";
@@ -241,8 +245,14 @@ public class PublicationService {
     private void notifierMembres(Classe classe, String auteurId, TypeNotification type,
                                 String titre, String message, String lien) {
         List<Inscription> inscriptions = inscriptionRepository.findByClasseId(classe.getId());
+        int triggered = 0;
+        int skippedMuted = 0;
         for (Inscription ins : inscriptions) {
-            if (!ins.getUtilisateurId().equals(auteurId) && Boolean.TRUE.equals(ins.getNotificationsActives())) {
+            if (ins.getUtilisateurId().equals(auteurId)) {
+                continue;
+            }
+            if (!Boolean.FALSE.equals(ins.getNotificationsActives())) {
+                triggered++;
                 notificationService.envoyerNotification(
                         ins.getUtilisateurId(),
                         classe.getId(),
@@ -252,7 +262,11 @@ public class PublicationService {
                         message,
                         lien
                 );
+            } else {
+                skippedMuted++;
             }
         }
+        log.info("[PUBLICATION NOTIFY] classeId={} | type={} | totalMembers={} | triggered={} | skippedMuted={}",
+                classe.getId(), type, inscriptions.size(), triggered, skippedMuted);
     }
 }

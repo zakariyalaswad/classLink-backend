@@ -66,4 +66,12 @@ public class Dtos {
         public Boolean dansApplication;
         public Boolean parEmail;
     }
+
+    public static class ForgotPasswordRequest {
+        public String email;
+    }
+
+    public static class TestEmailRequest {
+        public String to;
+    }
 }

@@ -1,5 +1,7 @@
 package xakariya.classlink.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
@@ -15,6 +17,8 @@ import java.util.Map;
 
 @RestController
 public class RemiseController {
+
+    private static final Logger log = LoggerFactory.getLogger(RemiseController.class);
 
     private final RemiseService remiseService;
     private final PublicationService publicationService;
@@ -53,6 +57,7 @@ public class RemiseController {
             Remise remise = remiseService.soumettreRemise(devoirId, userId, req.texte, req.piecesJointes);
             return ResponseEntity.ok(remise);
         } catch (Exception e) {
+            log.warn("[SUBMISSION CREATE FAILED] devoirId={} | userId={} | error={}", devoirId, userId, e.getMessage());
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
     }
@@ -66,6 +71,7 @@ public class RemiseController {
             Remise remise = remiseService.corrigerEtNoterRemise(id, teacherId, req.note, req.correction);
             return ResponseEntity.ok(remise);
         } catch (Exception e) {
+            log.warn("[SUBMISSION GRADE FAILED] remiseId={} | teacherId={} | error={}", id, teacherId, e.getMessage());
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
     }

@@ -1,5 +1,7 @@
 package xakariya.classlink.controller;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
@@ -12,6 +14,8 @@ import java.util.Map;
 
 @RestController
 public class CommentaireController {
+
+    private static final Logger log = LoggerFactory.getLogger(CommentaireController.class);
 
     private final CommentaireService commentaireService;
 
@@ -34,6 +38,7 @@ public class CommentaireController {
             Commentaire c = commentaireService.commenterPublication(pubId, userId, req.contenu);
             return ResponseEntity.ok(c);
         } catch (Exception e) {
+            log.warn("[COMMENT CREATE FAILED] pubId={} | userId={} | error={}", pubId, userId, e.getMessage());
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
     }

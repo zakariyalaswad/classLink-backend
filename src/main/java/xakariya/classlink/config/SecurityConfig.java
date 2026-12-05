@@ -49,6 +49,7 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/error").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/forgot-password").permitAll()
                         // Profile bootstrap is allowed before the email is verified (sign-up flow).
                         .requestMatchers(HttpMethod.POST, "/api/auth/register").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated()
