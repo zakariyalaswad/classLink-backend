@@ -67,6 +67,10 @@ public class AuthService {
                 found = utilisateurRepository.save(found);
             }
             initPreferencesInDatabaseIfEmpty(uid);
+            // Retry the welcome email for legacy profiles or previous failed deliveries.
+            if (!found.isWelcomeEmailSent()) {
+                found = sendWelcomeEmailIfPossible(found);
+            }
             return found;
         }
         Utilisateur u = new Utilisateur();
@@ -78,38 +82,50 @@ public class AuthService {
         Utilisateur saved = utilisateurRepository.save(u);
         initPreferencesInDatabaseIfEmpty(uid);
 
-        sendWelcomeEmailIfPossible(saved);
-        return saved;
+        return sendWelcomeEmailIfPossible(saved);
     }
 
-    private void sendWelcomeEmailIfPossible(Utilisateur user) {
+    /**
+     * Sends the welcome email until Google Apps Script confirms acceptance.
+     * The persisted flag prevents duplicate messages after successful delivery,
+     * while allowing a later /register retry when an earlier attempt failed.
+     */
+    private Utilisateur sendWelcomeEmailIfPossible(Utilisateur user) {
+        if (user.isWelcomeEmailSent()) {
+            return user;
+        }
         if (emailSender == null || emailTemplateService == null) {
-            log.debug("[AUTH EMAIL] GoogleAppsScriptEmailSender non injecté (constructeur legacy), email de bienvenue ignoré.");
-            return;
+            log.warn("[AUTH EMAIL] Sender unavailable; welcome email remains pending for uid={}", user.getId());
+            return user;
         }
         String toEmail = user.getEmail();
         if (!emailSender.isValidRecipientEmail(toEmail)) {
-            log.warn("[AUTH EMAIL] Inscription uid={} sans adresse email valide ('{}'), email de bienvenue ignoré.",
+            log.warn("[AUTH EMAIL] Invalid recipient; welcome email remains pending for uid={} email={}",
                     user.getId(), toEmail);
-            return;
+            return user;
         }
 
-        log.info("[AUTH EMAIL] Registration welcome email requested | uid={} | to={} | configured={}",
+        log.info("[AUTH EMAIL] Welcome email attempt | uid={} | to={} | configured={}",
                 user.getId(), toEmail, emailSender.isConfigured());
         try {
             String subject = emailTemplateService.buildWelcomeSubject();
             String html = emailTemplateService.buildWelcomeHtmlEmail(user.getNomComplet(), frontendUrl);
             GoogleAppsScriptEmailSender.EmailSendResult result =
                     emailSender.sendHtmlEmailWithRetry(toEmail, subject, html);
-            log.info("[AUTH EMAIL SENT] Welcome email accepté (requestId={}, httpStatus={}, message={}) pour uid={} <{}>",
-                    result.requestId(), result.httpStatus(), result.providerMessage(), user.getId(), toEmail);
+            user.setWelcomeEmailSent(true);
+            Utilisateur updated = utilisateurRepository.save(user);
+            log.info("[AUTH EMAIL SENT] Welcome email accepted and recorded (requestId={}, httpStatus={}) uid={} <{}>",
+                    result.requestId(), result.httpStatus(), user.getId(), toEmail);
+            return updated;
         } catch (GoogleAppsScriptEmailSender.EmailDeliveryException e) {
-            log.error("[AUTH EMAIL FAILED] Welcome email échoué pour uid={} <{}> | requestId={} | errorType={} | httpStatus={} | detail={}",
+            log.error("[AUTH EMAIL FAILED] Welcome email failed; it will be retried on next registration call | uid={} <{}> | requestId={} | errorType={} | httpStatus={} | detail={}",
                     user.getId(), toEmail, e.getRequestId(), e.getErrorType(), e.getStatusCode(),
                     emailSender.sanitizeErrorMessage(e));
+            return user;
         } catch (Exception e) {
-            log.error("[AUTH EMAIL FAILED] Erreur inattendue lors de l'envoi welcome email pour uid={} <{}> : {}",
+            log.error("[AUTH EMAIL FAILED] Unexpected welcome email error; it will be retried on next registration call | uid={} <{}> : {}",
                     user.getId(), toEmail, emailSender.sanitizeErrorMessage(e));
+            return user;
         }
     }
 
