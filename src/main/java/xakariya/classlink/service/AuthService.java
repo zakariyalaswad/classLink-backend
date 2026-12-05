@@ -95,7 +95,7 @@ public class AuthService {
      * The persisted flag prevents duplicate messages after successful delivery,
      * while allowing a later /register retry when an earlier attempt failed.
      */
-    private Utilisateur sendWelcomeEmailIfPossible(Utilisateur user) {
+    private synchronized Utilisateur sendWelcomeEmailIfPossible(Utilisateur user) {
         if (user.isWelcomeEmailSent()) {
             return user;
         }
