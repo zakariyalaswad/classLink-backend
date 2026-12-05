@@ -42,6 +42,10 @@ public class AuthController {
     @PostMapping("/register")
     public ResponseEntity<?> register(@AuthenticationPrincipal Jwt jwt, @RequestBody RegisterRequest req) {
         try {
+            if (jwt == null || !Boolean.TRUE.equals(jwt.getClaim("email_verified"))) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Veuillez vérifier votre adresse email avant de créer votre profil ClassLink."));
+            }
             Utilisateur u = authService.inscrire(jwt.getSubject(), req.nom, req.prenom, jwt.getClaimAsString("email"));
             return ResponseEntity.ok(u);
         } catch (IllegalArgumentException e) {
