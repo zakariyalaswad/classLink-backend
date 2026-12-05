@@ -10,6 +10,7 @@ public class Utilisateur implements Serializable {
     private String email;
     private String photoUrl;
     private LocalDateTime dateCreation;
+    private boolean welcomeEmailSent;
 
     public Utilisateur() {
         this.dateCreation = LocalDateTime.now();
@@ -61,6 +62,14 @@ public class Utilisateur implements Serializable {
 
     public void setDateCreation(LocalDateTime dateCreation) {
         this.dateCreation = dateCreation;
+    }
+
+    public boolean isWelcomeEmailSent() {
+        return welcomeEmailSent;
+    }
+
+    public void setWelcomeEmailSent(boolean welcomeEmailSent) {
+        this.welcomeEmailSent = welcomeEmailSent;
     }
 
     public String getNomComplet() {
