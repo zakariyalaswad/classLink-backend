@@ -239,17 +239,23 @@ public class AuthService {
         if (opt.isPresent() && tokenEmail != null && !tokenEmail.isBlank()) {
             Utilisateur u = opt.get();
             boolean changed = false;
+            boolean newlyVerified = !u.isEmailVerified();
             if (u.getEmail() == null || u.getEmail().isBlank()) {
                 u.setEmail(tokenEmail.trim().toLowerCase());
                 changed = true;
             }
-            if (!u.isEmailVerified()) {
+            if (newlyVerified) {
                 u.setEmailVerified(true);
                 changed = true;
             }
             if (changed) {
-                return Optional.of(utilisateurRepository.save(u));
+                u = utilisateurRepository.save(u);
             }
+            // Legacy profiles receive their welcome email only after a verified Firebase token reaches /me.
+            if (newlyVerified && !u.isWelcomeEmailSent()) {
+                u = sendWelcomeEmailIfPossible(u);
+            }
+            return Optional.of(u);
         }
         return opt;
     }
